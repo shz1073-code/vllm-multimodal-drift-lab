@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-multimodal-drift-lab"
+version = "0.2.0"
+description = "Single-GPU vLLM multimodal LoRA serving, 2x2 serving drift attribution, and frozen-vision temporal Pareto toolkit"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "pillow>=10.0"]
+
+[project.optional-dependencies]
+serve = ["fastapi>=0.110", "uvicorn>=0.29", "vllm>=0.8"]
+torch = ["torch>=2.2"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+mm-drift-lab = "mm_drift_lab.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mm_drift_lab*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
