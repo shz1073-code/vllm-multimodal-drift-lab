@@ -52,6 +52,18 @@ On an unseen-camera-cluster video classification benchmark (`44 videos / 871 cli
 
 ---
 
+---
+
+## Finding 3: Visual GRPO Reward-Hacking vs. Verifiable-DPO
+
+Under 49.4% majority-class imbalance on frozen-vision action classification (`cluster_test N=871`, 44 unseen videos):
+
+![Visual GRPO Reward-Hacking Curves](assets/grpo_reward_hacking_curves.png)
+
+- **Unweighted GRPO triggers majority collapse**: within 5 epochs on `cluster_dev`, `class_5` share surged **`+5.49 pp` (`54.61% -> 60.10%`)** while dev Macro-F1 dropped **`-8.90 pp` worst-case**.
+- **Mathematical insight**: per-group std normalization (`(r - mean) / std`) cancels constant per-sample class weights; `mm_drift_lab/vision/rl_diagnostics.py` implements Dr.GRPO variance-free weighted advantages + KL control.
+- **Verifiable On-Policy DPO** (hard negatives sampled from $\pi_{\text{ref}}$'s own errors) improved `cluster_dev` Macro-F1 **`+2.58 pp` (`50.05% -> 52.63%`)** and achieved **`44.03% [38.70, 48.78]`** on `cluster_test` (accuracy **`+4.02 pp`** vs `SFT-Balanced`, exact McNemar **`p = 0.0020`**).
+
 ## 60-Second Pure-CPU Quickstart
 
 No GPU or model weights are required to run the full test suite, audit the RTX 4090 `split_k=1` kernel JSON, and run the offline drift + observability demo:

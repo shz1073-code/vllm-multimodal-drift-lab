@@ -113,3 +113,43 @@ def test_observability_gate_temporal_localization_and_cli() -> None:
 
     out = subprocess.check_output([sys.executable, '-m', 'mm_drift_lab.cli', 'demo'], text=True)
     assert json.loads(out)['split_k_config_audit']['all_split_k_one'] is True
+
+
+def test_rl_diagnostics_and_boundary_refiner() -> None:
+    from mm_drift_lab.vision.boundary_refiner import (
+        BoundaryRefinerConfig, decode_boundary_aware, feature_change_curve
+    )
+    from mm_drift_lab.vision.rl_diagnostics import (
+        detect_reward_hacking, group_relative_advantages, inverse_frequency_weights
+    )
+
+    labels = np.array([0, 1, 2, 3, 4] + [5] * 20)
+    weights = inverse_frequency_weights(labels, classes=6)
+    assert weights[5] < weights[0] and np.isclose(weights.sum(), 6.0, atol=1e-4)
+    rewards = np.array([[1.0, 0.0, 1.0, 0.0]])
+    std_adv = group_relative_advantages(rewards, normalize_std=True)
+    assert np.allclose(group_relative_advantages(rewards * 4.0, True), std_adv, atol=1e-5)
+    dr_adv = group_relative_advantages(rewards * 4.0, normalize_std=False)
+    assert np.allclose(dr_adv, [[2.0, -2.0, 2.0, -2.0]])
+    audit = detect_reward_hacking(
+        [{'dev_majority_share': 0.50, 'dev_macro_f1': 0.50},
+         {'dev_majority_share': 0.60, 'dev_macro_f1': 0.42}],
+        0.50, 0.50,
+    )
+    assert audit['majority_collapse_observed'] is True
+
+    feats = np.zeros((16, 8), dtype=np.float32)
+    feats[:, 0] = 1.0
+    feats[6:10, 0] = 0.0
+    feats[6:10, 1] = 1.0
+    curve = feature_change_curve(feats)
+    centers = np.arange(16) * 8 + 32
+    probs = np.zeros((16, 6), dtype=np.float32)
+    probs[:, 5] = 0.9
+    probs[6:10, 1] = 0.85
+    probs[6:10, 5] = 0.05
+    rows = decode_boundary_aware(
+        'v1', centers, probs, (0, 200), BoundaryRefinerConfig(thresholds=(0.3,)),
+        feature_changes=curve,
+    )
+    assert rows and all(r['label'] == 1 for r in rows)
