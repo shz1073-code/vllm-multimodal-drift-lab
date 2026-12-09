@@ -64,6 +64,15 @@ Under 49.4% majority-class imbalance on frozen-vision action classification (`cl
 - **Mathematical insight**: per-group std normalization (`(r - mean) / std`) cancels constant per-sample class weights; `mm_drift_lab/vision/rl_diagnostics.py` implements Dr.GRPO variance-free weighted advantages + KL control.
 - **Verifiable On-Policy DPO** (hard negatives sampled from $\pi_{\text{ref}}$'s own errors) improved `cluster_dev` Macro-F1 **`+2.58 pp` (`50.05% -> 52.63%`)** and achieved **`44.03% [38.70, 48.78]`** on `cluster_test` (accuracy **`+4.02 pp`** vs `SFT-Balanced`, exact McNemar **`p = 0.0020`**).
 
+---
+
+## Finding 4: Rig-Invariant Fusion & ActionFormer-lite Long-Video Detection
+
+- **Unsupervised Per-Video Static-Background Centering + Dual-Stream Fusion (`P3-a`)**: Lifts unseen-rig Macro-F1 from **`44.81% -> 48.81% [42.54, 54.18]`** (`+5.79 pp` vs rich baseline, McNemar **`p = 1.41e-4`**) and cross-hospital `external observable (504)` from **`15.14% -> 17.63%`**.
+- **ActionFormer-lite 1D Boundary-Regression Detector (`P3-b`)**: Trained on 110 full videos over video-centered frozen vision features; on frozen unseen `cluster_test` (`44 videos / 449 GT`), jumps **`mAP@0.3`: `15.43% -> 24.09%`** (*non-overlapping 95% CIs*), **`mAP@0.5`: `4.77% -> 10.35%` (`2.17x`)**, **`mAP@0.7`: `0.25% -> 1.63%` (`6.52x`)**, and **`Macro-AR`: `23.85% -> 58.74%` (`2.46x`)**.
+
+![ActionFormer-lite vs P1-b](assets/p3b_actionformer_vs_p1b.png)
+
 ## 60-Second Pure-CPU Quickstart
 
 No GPU or model weights are required to run the full test suite, audit the RTX 4090 `split_k=1` kernel JSON, and run the offline drift + observability demo:

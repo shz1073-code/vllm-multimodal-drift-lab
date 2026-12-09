@@ -153,3 +153,19 @@ def test_rl_diagnostics_and_boundary_refiner() -> None:
         feature_changes=curve,
     )
     assert rows and all(r['label'] == 1 for r in rows)
+
+
+def test_rig_centering_strips_static_bias() -> None:
+    from mm_drift_lab.vision.rig_centering import video_center_sequence
+
+    rng = np.random.default_rng(7)
+    dyn = rng.normal(0.0, 1.0, size=(12, 16)).astype(np.float32)
+    bias = np.zeros(16, dtype=np.float32)
+    bias[0] = 60.0
+    out_a = video_center_sequence(dyn + bias)
+    out_b = video_center_sequence(dyn + 2.0 * bias)
+    assert out_a.shape == (12, 32)
+    cos = float(np.dot(out_a.ravel(), out_b.ravel()) / (
+        np.linalg.norm(out_a) * np.linalg.norm(out_b) + 1e-12
+    ))
+    assert cos > 0.90

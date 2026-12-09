@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-multimodal-drift-lab"
-version = "0.3.0"
+version = "0.4.0"
 description = "Single-GPU vLLM multimodal LoRA serving, 2x2 serving drift attribution, and frozen-vision temporal Pareto toolkit"
 readme = "README.md"
 license = {text = "Apache-2.0"}
