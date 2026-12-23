@@ -27,5 +27,8 @@ jobs:
         run: python scripts/check_release_hygiene.py
       - name: Pure-CPU unit test suite
         run: pytest tests -q
-      - name: CLI offline demo smoke test
-        run: python -m mm_drift_lab.cli demo
+      - name: CLI offline demo smoke tests
+        run: |
+          python -m mm_drift_lab.cli demo
+          python -m mm_drift_lab.cli kv-plan --preset qwen35-4b --vram-gib 24
+          python -m mm_drift_lab.cli bench-demo --concurrency 4 --requests 8

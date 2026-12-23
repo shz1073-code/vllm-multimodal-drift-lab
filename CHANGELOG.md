@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.0 (2026-12-23)
+- **Hybrid KV-Cache & Linear-State Capacity Planner (`mm_drift_lab/serving/kv_planner.py`)**: analytical paged KV-cache, hybrid linear-attention recurrent state (`qwen35-4b`, `qwen25-vl-7b`, `llama31-8b`, `qwen25-32b`), LoRA, and vision activation planner (`kv-plan` CLI).
+- **Zero-Dependency Async OpenAI SSE Benchmarker (`mm_drift_lab/serving/sse_bench.py`)**: pure-`asyncio` streaming load generator measuring P50/P95/P99 TTFT, TPOT, ITL, E2E latency, aggregate `tok/s`, and SLA Goodput, plus deterministic offline `MockSSEServer` (`bench` and `bench-demo` CLI).
+- Added unit tests (`tests/test_serving_infra.py`) and CI smoke checks for `kv-plan` and `bench-demo`.
+
 ## v0.4.0 (2026-12-09)
 - Added `mm_drift_lab/vision/rig_centering.py` (unsupervised per-video static-background centering) and verified Phase 3 benchmarks: unseen-rig Macro-F1 **44.81% -> 48.81%** (`p=1.41e-4`) and ActionFormer-lite long-video `mAP@0.3` **15.43% -> 24.09%**, `mAP@0.5` **4.77% -> 10.35% (2.17x)**, `mAP@0.7` **0.25% -> 1.63% (6.52x)**.
 

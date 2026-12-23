@@ -4,17 +4,27 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![CI](https://github.com/shz1073-code/vllm-multimodal-drift-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/shz1073-code/vllm-multimodal-drift-lab/actions)
 
-**Diagnosing and controlling structured-output drift in single-GPU vLLM multimodal LoRA serving, plus frozen-vision temporal video tools.**
+**Single-GPU AI serving infrastructure toolkit: hybrid KV-cache/linear-state capacity planner, zero-dependency async OpenAI SSE TTFT/TPOT/Goodput benchmarker, `split_k=1` Triton LoRA audits, and 2x2 multimodal drift attribution.**
+
+<p align="center">
+  <img src="assets/serving_kv_budget_comparison.png" alt="Single-GPU Hybrid KV Capacity Planner and Serving Infra Workflow" width="100%">
+</p>
+
+## What's Inside (`v0.5.0`)
+
+1. **Hybrid KV-Cache & Linear-State Capacity Planner (`mm_drift_lab/serving/kv_planner.py`)**: analytically computes exact paged KV bytes/token, fixed recurrent state for hybrid linear-attention models (e.g., `Qwen3.5-4B`'s 24 linear + 8 full GQA layers), LoRA slot overhead, and vision encoder activation budgets before spinning up a GPU. Flags OOM configs and multimodal LoRA prefix-caching drift risks upfront.
+2. **Zero-Dependency Async OpenAI SSE Load Benchmarker (`mm_drift_lab/serving/sse_bench.py`)**: pure-`asyncio` client targeting `/v1/chat/completions` (`stream=True`) that records P50/P95/P99 **TTFT**, **TPOT**, **ITL**, end-to-end latency, aggregate `tok/s`, and **SLA Goodput** — plus a built-in `MockSSEServer` for deterministic CI smoke tests (`bench-demo`).
+3. **2x2 Multimodal LoRA Serving Drift Attribution (`mm_drift_lab/serving/drift.py`, `vllm_worker.py`, `audit_vllm_lora.py`)**: custom RTX 4090 `split_k=1` Triton LoRA SHRINK overrides, startup GPU buffer verification RPC, fail-closed HTTP 400 guards against text-only calls on multimodal LoRAs, and factorial drift isolation.
+
+---
+
+## Core Serving Finding (RTX 4090, BF16, `temperature=0`, `seed=42`, `split_k=1`)
+
+When serving a multimodal VLM with LoRA adapters in vLLM, turning on performance flags silently alters structured JSON outputs — even after pinning `temperature=0`, `seed=42`, `mm_processor_cache_gb=0`, and overriding Triton LoRA shrink kernels to `split_k=1`.
 
 <p align="center">
   <img src="assets/serving_drift_2x2.png" alt="2x2 vLLM Serving Drift Attribution and Scaling" width="100%">
 </p>
-
-## The Core Finding (RTX 4090, BF16, `temperature=0`, `seed=42`, `split_k=1`)
-
-When serving a multimodal VLM with LoRA adapters in vLLM, turning on performance flags silently alters structured JSON outputs — even after pinning `temperature=0`, `seed=42`, `mm_processor_cache_gb=0`, and overriding Triton LoRA shrink kernels to `split_k=1`.
-
-To isolate the cause, we ran a 2x2 factorial sweep over `max_num_seqs` (`1` vs `4`) and `enable_prefix_caching` (`False` vs `True`):
 
 | Config | `max_num_seqs` | `prefix_caching` | Throughput (`req/min`) | Decode (`tok/s`) | Motion-Slot Match | Drift vs. Cell 1 |
 |---|---:|---|---:|---:|---:|---|
@@ -30,16 +40,26 @@ To isolate the cause, we ran a 2x2 factorial sweep over `max_num_seqs` (`1` vs `
 
 ## Try It in 30 Seconds (No GPU Needed)
 
-All request guards, `split_k=1` JSON audits, drift math, and temporal decoders run on pure CPU:
+All capacity planning, SSE load benchmarking (via offline mock server), `split_k=1` JSON audits, drift math, and temporal decoders run on pure CPU:
 
 ```bash
 git clone https://github.com/shz1073-code/vllm-multimodal-drift-lab.git
 cd vllm-multimodal-drift-lab
 pip install -e ".[dev]"
 
-pytest tests -q
-python -m mm_drift_lab.cli demo
+# 1. Size paged KV-cache & hybrid recurrent state for 24 GB GPU
+python -m mm_drift_lab.cli kv-plan --preset qwen35-4b --vram-gb 24 --kv-dtype fp8 --lora-rank 16
+
+# 2. Run offline async SSE TTFT / TPOT / ITL / SLA Goodput benchmark
+python -m mm_drift_lab.cli bench-demo --requests 12 --concurrency 4
+
+# 3. Benchmark a live OpenAI-compatible vLLM endpoint
+python -m mm_drift_lab.cli bench --url http://127.0.0.1:8000/v1/chat/completions \
+  --model Qwen/Qwen3.5-4B --requests 32 --concurrency 8 --ttft-sla-ms 300 --tpot-sla-ms 35
+
+# 4. Audit Triton LoRA split_k=1 config + run tests
 python -m mm_drift_lab.cli audit-shrink configs/vllm_lora_splitk1_4090/NVIDIA_GeForce_RTX_4090_SHRINK.json
+pytest tests -q
 ```
 
 ### Launching the GPU vLLM Worker with Startup `split_k=1` RPC Audit
@@ -62,28 +82,27 @@ python -m mm_drift_lab.serving.vllm_worker \
 
 ## Frozen-Vision Video Benchmarks (Single RTX 4090)
 
-This repo also bundles the lightweight frozen-vision toolkit extracted from [Interventional-X](https://github.com/shz1073-code/interventional-x):
+This repo also bundles the lightweight frozen-vision temporal toolkit extracted from [Interventional-X](https://github.com/shz1073-code/interventional-x):
 
 - **Unsupervised Per-Video Rig Centering** (`mm_drift_lab/vision/rig_centering.py`): stripping static camera background lifts unseen-rig classification Macro-F1 from **44.81% -> 48.81%** (`p = 1.41e-4`, `0.74 GiB` VRAM vs. `8.64 GiB` / `23.26%` for 4B end-to-end LoRA).
 - **Long-Video Action Detection**: an ActionFormer-lite 1D multi-scale detector over video-centered frozen features reaches **24.09% `mAP@0.3`**, **10.35% `mAP@0.5` (`2.17x`)**, and **1.63% `mAP@0.7` (`6.52x`)** vs. sliding-window `15.43% / 4.77% / 0.25%`.
 - **GRPO Reward-Hacking Diagnostics** (`mm_drift_lab/vision/rl_diagnostics.py`): catches majority-class collapse (`class_5` surge `+5.49 pp`, worst dev F1 `-8.90 pp`) and provides variance-free Dr.GRPO weighting.
 
-<p align="center">
-  <img src="assets/p3b_actionformer_vs_p1b.png" alt="ActionFormer-lite vs Sliding Window" width="96%">
-</p>
-
 <details>
-<summary><b>More figures: 34-point Pareto curve &amp; GRPO reward-hacking curves</b></summary>
+<summary><b>More figures: ActionFormer-lite, 34-point Pareto curve &amp; GRPO reward-hacking curves</b></summary>
 <br>
+<img src="assets/p3b_actionformer_vs_p1b.png" alt="ActionFormer-lite vs Sliding Window" width="95%">
+<br><br>
 <img src="assets/accuracy_latency_pareto.png" alt="Accuracy Latency Pareto" width="95%">
 <br><br>
 <img src="assets/grpo_reward_hacking_curves.png" alt="GRPO Reward Hacking" width="95%">
 </details>
 
-## Related Projects
+## Related AI Infra Repositories
 
+- **[agent-eval-harness](https://github.com/shz1073-code/agent-eval-harness)** — Zero-dependency eval & execution infra: SHA-256 verified `RunLedger`/`ReleaseGate`, contamination firewall, and SQLite WAL `LeaseQueue`.
+- **[video-verifier-kit](https://github.com/shz1073-code/video-verifier-kit)** — CPU-first 3-tier video verifier funnel, expected-logit VLM de-saturation, position-bias audit, and GRPO/DPO reward diagnostics.
 - **[Interventional-X](https://github.com/shz1073-code/interventional-x)** — Full multimodal fluoroscopy video & medical agent stack.
-- **[agent-eval-harness](https://github.com/shz1073-code/agent-eval-harness)** — Zero-dependency statistical evaluation, leakage CI lint, `RunLedger`, and `ReleaseGate`.
 
 ## License
 
