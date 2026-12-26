@@ -36,6 +36,17 @@ When serving a multimodal VLM with LoRA adapters in vLLM, turning on performance
 
 **Practical takeaway:** **`enable_prefix_caching=True` causes 3x more semantic drift (`-75 pp`) than `max_num_seqs=4` continuous batching (`-25 pp`)**. Keep `--mode deterministic` (`seq=1, prefix=off`) for evals and audits, and expose `--max-sequences` and `--prefix-caching on|off` independently.
 
+### `v0.6.0` Supplement: 32-Layer `Qwen3.5-4B` Transformers Reference Drift Probe
+
+To inspect layer-by-layer numerical behavior independently of vLLM, we instrumented all 32 decoder layers (`24 linear_attention` + `8 full_attention`) of `Qwen3.5-4B` in a **Hugging Face Transformers BF16 SDPA reference probe** across 6 real video trajectories with identical active tokens (*note: this is a Transformers reference observation, not a measured vLLM runtime defect*):
+
+- **Split prefix-cache decode** (`chunk_gated_delta_rule` -> `fused_recurrent_gated_delta_rule`): linear-layer mean rel-L2 `2.27%`, full-layer mean `2.37%`, final `L31` `3.17%`, next-token `KL = 0.00141`, Top-1 preserved `6/6`.
+- **Mixed-padding `batch=4` (measured on aligned left-padded row 3)**: linear-layer mean rel-L2 `3.98%`, full-layer mean `4.42%`, final `L31` `8.88%`, next-token `KL = 0.00664` (`Linf = 1.294`), Top-1 preserved `6/6`.
+
+<p align="center">
+  <img src="assets/v6_p3_verifier_grad_and_qwen32l.png" alt="Verifier Gradient Alignment and Qwen3.5-4B 32-Layer BF16 Reference Drift Profile" width="100%">
+</p>
+
 ---
 
 ## Try It in 30 Seconds (No GPU Needed)

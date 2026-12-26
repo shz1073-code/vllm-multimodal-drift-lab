@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.6.0 (2026-12-26)
+- Added 32-layer Hugging Face Transformers BF16 SDPA reference drift profile of `Qwen3.5-4B` (`24 linear_attention` + `8 full_attention` layers, `assets/v6_p3_verifier_grad_and_qwen32l.png`): across 6 real video trajectories with identical active tokens, split prefix-cache decode yields `3.17%` final-layer relative L2 drift (`KL=0.00141`, Top-1 `6/6`) and mixed-padding `batch=4` (row 3) yields `8.88%` final-layer relative L2 drift (`KL=0.00664`, `Linf=1.294`, Top-1 `6/6`), clearly separated from vLLM runtime measurements.
+
 ## v0.5.0 (2026-12-23)
 - **Hybrid KV-Cache & Linear-State Capacity Planner (`mm_drift_lab/serving/kv_planner.py`)**: analytical paged KV-cache, hybrid linear-attention recurrent state (`qwen35-4b`, `qwen25-vl-7b`, `llama31-8b`, `qwen25-32b`), LoRA, and vision activation planner (`kv-plan` CLI).
 - **Zero-Dependency Async OpenAI SSE Benchmarker (`mm_drift_lab/serving/sse_bench.py`)**: pure-`asyncio` streaming load generator measuring P50/P95/P99 TTFT, TPOT, ITL, E2E latency, aggregate `tok/s`, and SLA Goodput, plus deterministic offline `MockSSEServer` (`bench` and `bench-demo` CLI).
