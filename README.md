@@ -47,6 +47,18 @@ To inspect layer-by-layer numerical behavior independently of vLLM, we instrumen
   <img src="assets/v6_p3_verifier_grad_and_qwen32l.png" alt="Verifier Gradient Alignment and Qwen3.5-4B 32-Layer BF16 Reference Drift Profile" width="100%">
 </p>
 
+### `v0.7.0` Causal Dissection: Vision Batching Dominates & Gated-DeltaNet State Is Already FP32 ([full report](docs/v7_qwen_hybrid_drift_causal.md))
+
+Separating every serving factor independently on `Qwen3.5-4B` (Transformers 5.19.0 PyTorch fallback SDPA backend, `N = 24` dev videos across 7 unseen rigs; `N = 12` precision arms; `N = 6` full-FP32 closure; `N = 1` operator replay / local 32-layer injection / latency) falsified our earlier Gated-DeltaNet hypothesis:
+
+<p align="center">
+  <img src="assets/v7_qwen_hybrid_drift_causal.png" alt="V7-3 Qwen3.5-4B Single-Factor Causal Drift Dissection and FP32 Closure" width="100%">
+</p>
+
+- **Gated-DeltaNet operator myth busted**: replaying `torch_chunk_gated_delta_rule` vs `torch_recurrent_gated_delta_rule` on identical inputs (`L00, L16, L30`) differs by only **`2.60e-7`–`9.48e-6`** output rel-L2 (`1.17e-6`–`1.91e-6` state rel-L2; PyTorch fallback state is already FP32). Forcing sequential recurrence on both paths (`P6`) increases latency **9.15× (`103.2 -> 944.6 ms`)** with minimal drift reduction (`5.32% -> 4.64%`).
+- **Vision encoder batching (`V2_vision_only`) is >2× larger than every LM factor**: batching only the BF16 vision encoder (`b=4`, LM `b=1`) yields **`10.44%` final drift (`66.7%` Top-1, `N=24`)**, versus `4.84%–5.13%` (`83.3%–87.5%` Top-1) for LM batching (`F1`), left-padding (`F2`), and split-cache decode (`F3b`), while parity (`R1`) and cache-alloc (`F3a`) controls stay at `0.000%` (`100%` Top-1).
+- **Distributed BF16 rounding & FP32 closure**: controlled single-layer injection shows `full_attention` (`0.642%` F1 / `0.329%` F2) injects **1.5×–1.9×** more local error per layer than `linear_attention` (`0.429%` / `0.169%`), while MLP injects `0.393%` under F1 and `0.000%` under F2. Converting only the vision encoder to FP32 cuts visual-embedding batch drift **391× (`4.72% -> 0.012%`)** and achieves **`100%` internal batch Top-1 consistency** (`N=12`, though shifting single-sample logits vs BF16 by `KL = 0.0221`), and full-model FP32 (`N=6`) collapses all five drifts to **`0.0005%–0.0034%` (`100%` Top-1)**. (*All v0.7.0 findings are Transformers fallback observations; fused FLA/vLLM serving latency tradeoffs require separate benchmarking.*)
+
 ---
 
 ## Try It in 30 Seconds (No GPU Needed)

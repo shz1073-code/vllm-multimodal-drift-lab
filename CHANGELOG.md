@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.0 (2026-12-27)
+- Added V7-3 single-factor causal drift dissection & precision attribution on `Qwen3.5-4B` (Transformers 5.19.0 PyTorch fallback SDPA backend, `docs/v7_qwen_hybrid_drift_causal.md`, `assets/v7_qwen_hybrid_drift_causal.png`):
+  - Separates `R1_parity` (`0.000%`), `F3a_cache_full` (`0.000%`), `F1_ident/distinct_b4` (`4.84%`), `F2_leftpad31` (`5.04%`), `F3b_split_cache` (`5.13%`), and **`V2_vision_only` (`10.44%`, `66.7%` Top-1)** across `N = 24` dev videos spanning 7 unseen rigs.
+  - Falsifies Gated-DeltaNet chunk-vs-recurrent state drift (`1.17e-6..1.91e-6` state rel-L2 on identical inputs; `P6` sequential recurrence costs `9.15×` latency for minimal drift reduction) and shows `full_attention` injects `1.5×–1.9×` more local error per layer than `linear_attention` (`N = 1`, 32 layers).
+  - Benchmarks reversible precision arms `P0..P7` (`N = 12`), FP32 vision encoder (`-391×` embedding drift, `100%` internal batch Top-1 consistency, `0.0221` KL vs BF16 single-sample reference), and full-model FP32 causal closure (`0.0005%–0.0034%`, `100%` Top-1, `N = 6`).
+
 ## v0.6.0 (2026-12-26)
 - Added 32-layer Hugging Face Transformers BF16 SDPA reference drift profile of `Qwen3.5-4B` (`24 linear_attention` + `8 full_attention` layers, `assets/v6_p3_verifier_grad_and_qwen32l.png`): across 6 real video trajectories with identical active tokens, split prefix-cache decode yields `3.17%` final-layer relative L2 drift (`KL=0.00141`, Top-1 `6/6`) and mixed-padding `batch=4` (row 3) yields `8.88%` final-layer relative L2 drift (`KL=0.00664`, `Linf=1.294`, Top-1 `6/6`), clearly separated from vLLM runtime measurements.
 
