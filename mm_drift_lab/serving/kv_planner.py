@@ -1,4 +1,4 @@
-"""Analytical KV-cache, hybrid-attention state, and concurrency planner for LLM/VLM serving."""
+"""Analytical KV-cache, hybrid-attention, MLA, MoE, and concurrency planner for LLM/VLM serving."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -30,10 +30,16 @@ class ModelArchSpec:
     vision_encoder_params_b: float = 0.0
     default_weight_dtype: str = 'bf16'
     default_kv_dtype: str = 'bf16'
+    hidden_size: int = 0
+    kv_lora_rank: int = 0
+    qk_rope_head_dim: int = 0
+    num_local_experts: int = 0
+    num_experts_per_tok: int = 0
+    arch_family: str = 'gqa'
 
 
 PRESETS: dict[str, ModelArchSpec] = {
-    # Qwen3.5-4B: 32 decoder layers = 24 Gated-DeltaNet linear + 8 full GQA + 0.33B vision tower
+    # Qwen3.5-4B: 32 layers (24 Gated-DeltaNet FP32 state + Conv1D + 8 full GQA) + 0.33B vision
     'qwen35-4b': ModelArchSpec(
         name='Qwen3.5-4B (Hybrid 24-Linear + 8-Full + Vision)',
         params_billions=4.54,
@@ -41,8 +47,11 @@ PRESETS: dict[str, ModelArchSpec] = {
         num_kv_heads=4,
         head_dim=256,
         num_linear_attn_layers=24,
-        linear_state_bytes_per_layer=2 * 16 * 128 * 128,
+        # FP32 recurrent state (4 * 16 * 128 * 128) + BF16 Conv1D state (2 * 4 * 3 * 16 * 128)
+        linear_state_bytes_per_layer=4 * 16 * 128 * 128 + 2 * 4 * (3 * 16 * 128),
         vision_encoder_params_b=0.33,
+        hidden_size=2560,
+        arch_family='vlm_hybrid',
     ),
     'qwen25-vl-7b': ModelArchSpec(
         name='Qwen2.5-VL-7B (28 Full GQA + Vision)',
@@ -51,6 +60,8 @@ PRESETS: dict[str, ModelArchSpec] = {
         num_kv_heads=4,
         head_dim=128,
         vision_encoder_params_b=0.67,
+        hidden_size=3584,
+        arch_family='vlm_gqa',
     ),
     'llama31-8b': ModelArchSpec(
         name='Llama-3.1-8B (32 Full GQA)',
@@ -58,6 +69,8 @@ PRESETS: dict[str, ModelArchSpec] = {
         num_full_attn_layers=32,
         num_kv_heads=8,
         head_dim=128,
+        hidden_size=4096,
+        arch_family='gqa',
     ),
     'qwen25-32b': ModelArchSpec(
         name='Qwen2.5-32B (64 Full GQA)',
@@ -65,8 +78,218 @@ PRESETS: dict[str, ModelArchSpec] = {
         num_full_attn_layers=64,
         num_kv_heads=8,
         head_dim=128,
+        hidden_size=5120,
+        arch_family='gqa',
     ),
 }
+
+
+def _hf_dtype_str(raw: Any) -> str:
+    s = str(raw or 'bfloat16').lower()
+    if 'float32' in s or s == 'fp32':
+        return 'fp32'
+    if 'float16' in s or s == 'fp16':
+        return 'fp16'
+    if 'float8' in s or 'fp8' in s:
+        return 'fp8'
+    if 'int8' in s:
+        return 'int8'
+    if 'int4' in s or 'awq' in s or 'gptq' in s:
+        return 'int4'
+    return 'bf16'
+
+
+def _estimate_vision_params_b(vision_cfg: dict[str, Any]) -> float:
+    depth = int(vision_cfg.get('depth') or vision_cfg.get('num_hidden_layers') or 0)
+    hidden = int(vision_cfg.get('hidden_size') or vision_cfg.get('embed_dim') or 0)
+    if depth <= 0 or hidden <= 0:
+        return 0.0
+    inter = int(vision_cfg.get('intermediate_size') or (hidden * 4))
+    per_layer = (4 * hidden * hidden) + (3 * hidden * inter)
+    return (depth * per_layer) / 1e9
+
+
+def _parse_layer_split(text_cfg: dict[str, Any], num_layers: int) -> tuple[int, int]:
+    linear_tokens = ('linear', 'mamba', 'ssm', 'deltanet', 'recurrent', 'rwkv', 'gla')
+    layer_types = text_cfg.get('layer_types')
+    if isinstance(layer_types, list) and len(layer_types) == num_layers:
+        n_lin = sum(
+            1 for lt in layer_types if any(tok in str(lt).lower() for tok in linear_tokens)
+        )
+        n_full = num_layers - n_lin
+        return n_full, n_lin
+
+    pattern = text_cfg.get('hybrid_override_pattern')
+    if isinstance(pattern, str) and pattern:
+        n_full = pattern.count('*')
+        n_lin = sum(1 for ch in pattern if ch in ('M', 'L', 'R'))
+        n_other = sum(1 for ch in pattern if ch in ('-', 'E'))
+        if n_full + n_lin + n_other == num_layers and (n_full + n_lin) > 0:
+            return n_full, n_lin
+
+    full_interval = text_cfg.get('full_attention_interval')
+    if isinstance(full_interval, int) and full_interval >= 2:
+        n_full = num_layers // full_interval
+        return n_full, num_layers - n_full
+
+    attn_period = text_cfg.get('attn_layer_period')
+    if isinstance(attn_period, int) and attn_period >= 2:
+        offset = int(text_cfg.get('attn_layer_offset', 0))
+        n_full = sum(1 for i in range(num_layers) if (i - offset) % attn_period == 0)
+        return n_full, num_layers - n_full
+
+    return num_layers, 0
+
+
+def _compute_linear_state_bytes(text_cfg: dict[str, Any], hidden_size: int) -> int:
+    # Qwen3.5 / Gated-DeltaNet style linear attention (FP32 recurrent state + BF16 Conv1D state)
+    k_heads = int(text_cfg.get('linear_num_key_heads') or 0)
+    k_dim = int(text_cfg.get('linear_key_head_dim') or 0)
+    v_heads = int(text_cfg.get('linear_num_value_heads') or k_heads)
+    v_dim = int(text_cfg.get('linear_value_head_dim') or k_dim)
+    if k_heads > 0 and k_dim > 0 and v_dim > 0:
+        state_heads = max(k_heads, v_heads)
+        recur_bytes = 4 * state_heads * k_dim * v_dim
+        conv_k = int(text_cfg.get('linear_conv_kernel_dim') or 4)
+        conv_channels = (2 * k_heads * k_dim) + (v_heads * v_dim)
+        conv_bytes = 2 * conv_k * conv_channels
+        return int(recur_bytes + conv_bytes)
+
+    # Mamba / Jamba style SSM state (FP32 recurrent state + BF16 Conv1D state)
+    d_state = int(text_cfg.get('mamba_d_state') or text_cfg.get('ssm_state_size') or 0)
+    if d_state > 0:
+        expand = int(text_cfg.get('mamba_expand') or 2)
+        d_inner = int(text_cfg.get('mamba_d_inner') or (hidden_size * expand))
+        d_conv = int(text_cfg.get('mamba_d_conv') or 4)
+        return int(4 * d_inner * d_state + 2 * d_conv * d_inner)
+
+    # Conservative fallback for unspecified hybrid linear layers
+    return int(4 * hidden_size * 128 + 2 * 4 * hidden_size)
+
+
+def spec_from_hf_config(
+    config: dict[str, Any],
+    *,
+    name: str | None = None,
+    params_billions: float | None = None,
+) -> ModelArchSpec:
+    """Auto-parse any Hugging Face config.json (GQA, hybrid linear, DeepSeek MLA, MoE, VLM)."""
+    if not isinstance(config, dict) or not config:
+        raise ValueError('invalid_hf_config')
+
+    text_cfg = config.get('text_config') if isinstance(config.get('text_config'), dict) else config
+    vision_cfg = (
+        config.get('vision_config') if isinstance(config.get('vision_config'), dict) else None
+    )
+
+    num_layers = int(text_cfg.get('num_hidden_layers') or text_cfg.get('n_layer') or 0)
+    hidden_size = int(text_cfg.get('hidden_size') or text_cfg.get('n_embd') or 0)
+    num_heads = int(text_cfg.get('num_attention_heads') or text_cfg.get('n_head') or 0)
+    if num_layers <= 0 or hidden_size <= 0 or num_heads <= 0:
+        raise ValueError('invalid_hf_config_missing_core_dims')
+
+    num_kv_heads = int(text_cfg.get('num_key_value_heads') or num_heads)
+    head_dim = int(text_cfg.get('head_dim') or max(1, hidden_size // num_heads))
+    vocab_size = int(text_cfg.get('vocab_size') or 32000)
+
+    num_full, num_linear = _parse_layer_split(text_cfg, num_layers)
+    linear_bytes = _compute_linear_state_bytes(text_cfg, hidden_size) if num_linear > 0 else 0
+
+    kv_lora_rank = int(text_cfg.get('kv_lora_rank') or 0)
+    qk_rope_head_dim = int(text_cfg.get('qk_rope_head_dim') or (64 if kv_lora_rank > 0 else 0))
+
+    num_experts = int(
+        text_cfg.get('num_local_experts')
+        or text_cfg.get('n_routed_experts')
+        or text_cfg.get('num_experts')
+        or 0
+    )
+    experts_per_tok = int(
+        text_cfg.get('num_experts_per_tok')
+        or text_cfg.get('num_selected_experts')
+        or 0
+    )
+
+    vision_params_b = _estimate_vision_params_b(vision_cfg) if vision_cfg is not None else 0.0
+
+    if params_billions is not None:
+        est_params_b = float(params_billions)
+    else:
+        tie_emb = bool(text_cfg.get('tie_word_embeddings', False))
+        emb_params = vocab_size * hidden_size * (1 if tie_emb else 2)
+        if kv_lora_rank > 0:
+            q_lora = int(text_cfg.get('q_lora_rank') or hidden_size)
+            qk_nope = int(text_cfg.get('qk_nope_head_dim') or 128)
+            v_head = int(text_cfg.get('v_head_dim') or 128)
+            attn_per_layer = (
+                hidden_size * (q_lora + kv_lora_rank + qk_rope_head_dim)
+                + q_lora * num_heads * (qk_nope + qk_rope_head_dim)
+                + kv_lora_rank * num_heads * (qk_nope + v_head)
+                + num_heads * v_head * hidden_size
+            )
+        else:
+            q_dim = num_heads * head_dim
+            kv_dim = num_kv_heads * head_dim
+            attn_per_layer = hidden_size * (q_dim + 2 * kv_dim + q_dim)
+
+        inter = int(text_cfg.get('intermediate_size') or (hidden_size * 4))
+        if num_experts > 1:
+            moe_inter = int(text_cfg.get('moe_intermediate_size') or inter)
+            n_shared = int(text_cfg.get('n_shared_experts') or 0)
+            dense_prefix = int(text_cfg.get('first_k_dense_replace') or 0)
+            moe_layers = max(0, num_layers - dense_prefix)
+            ffn_total = (
+                dense_prefix * (3 * hidden_size * inter)
+                + moe_layers * ((num_experts + n_shared) * 3 * hidden_size * moe_inter)
+            )
+        else:
+            ffn_total = num_layers * (3 * hidden_size * inter)
+
+        lin_per_layer = 4 * hidden_size * hidden_size
+        total_text = emb_params + num_full * attn_per_layer + num_linear * lin_per_layer + ffn_total
+        est_params_b = (total_text / 1e9) + vision_params_b
+
+    tags: list[str] = []
+    if vision_cfg is not None:
+        tags.append('vlm')
+    if kv_lora_rank > 0:
+        tags.append('mla')
+    elif num_linear > 0:
+        tags.append('hybrid_linear')
+    else:
+        tags.append('gqa')
+    if num_experts > 1:
+        tags.append('moe')
+    arch_family = '_'.join(tags)
+
+    archs = config.get('architectures')
+    inferred_name = (
+        name
+        or (str(archs[0]) if isinstance(archs, list) and archs else None)
+        or str(config.get('model_type') or text_cfg.get('model_type') or 'hf-model')
+    )
+    weight_dtype = _hf_dtype_str(
+        text_cfg.get('torch_dtype') or config.get('torch_dtype') or text_cfg.get('dtype')
+    )
+
+    return ModelArchSpec(
+        name=inferred_name,
+        params_billions=round(est_params_b, 3),
+        num_full_attn_layers=num_full,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        num_linear_attn_layers=num_linear,
+        linear_state_bytes_per_layer=linear_bytes,
+        vision_encoder_params_b=round(vision_params_b, 3),
+        default_weight_dtype=weight_dtype,
+        default_kv_dtype='bf16' if weight_dtype in ('int4', 'int8') else weight_dtype,
+        hidden_size=hidden_size,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        num_local_experts=num_experts,
+        num_experts_per_tok=experts_per_tok,
+        arch_family=arch_family,
+    )
 
 
 @dataclass(frozen=True)
@@ -88,6 +311,9 @@ class CapacityPlan:
     recommended_deterministic_seqs: int
     recommended_throughput_seqs: int
     warnings: tuple[str, ...]
+    shared_prefix_mib: float = 0.0
+    lora_overhead_gib: float = 0.0
+    arch_family: str = 'gqa'
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -109,14 +335,20 @@ def plan_capacity(
     block_size: int = 16,
 ) -> CapacityPlan:
     """Estimate exact paged KV-cache footprint and safe max_num_seqs for single-GPU serving."""
-    if vram_gib <= 0 or not 0.1 <= gpu_memory_utilization <= 0.99:
+    if not math.isfinite(vram_gib) or vram_gib <= 0 or not 0.1 <= gpu_memory_utilization <= 0.99:
         raise ValueError('invalid_vram_or_utilization')
     if prompt_tokens < 0 or vision_tokens < 0 or output_tokens <= 0:
         raise ValueError('invalid_token_budget')
-    if not 0.0 <= shared_prefix_ratio < 1.0:
+    if not math.isfinite(shared_prefix_ratio) or not 0.0 <= shared_prefix_ratio <= 1.0:
         raise ValueError('invalid_shared_prefix_ratio')
     if block_size <= 0:
         raise ValueError('invalid_block_size')
+    if lora_rank < 0:
+        raise ValueError('invalid_lora_rank')
+    if lora_slots < 1:
+        raise ValueError('invalid_lora_slots')
+    if not math.isfinite(cuda_graph_reserve_gib) or cuda_graph_reserve_gib < 0.0:
+        raise ValueError('invalid_cuda_graph_reserve_gib')
 
     w_dtype = (weight_dtype or spec.default_weight_dtype).lower()
     k_dtype = (kv_dtype or spec.default_kv_dtype).lower()
@@ -125,37 +357,72 @@ def plan_capacity(
 
     usable_gib = vram_gib * gpu_memory_utilization
     weights_gib = (spec.params_billions * 1e9 * DTYPE_BYTES[w_dtype]) / (1024 ** 3)
-    # LoRA adapters + vision encoder activation buffer + CUDA graph capture workspace
-    lora_gib = (lora_rank * lora_slots * 0.008) if lora_rank > 0 else 0.0
+
+    # Scale LoRA adapter memory with layer count, hidden size, rank, and slot count
+    total_layers = max(1, spec.num_full_attn_layers + spec.num_linear_attn_layers)
+    hidden = spec.hidden_size if spec.hidden_size > 0 else max(
+        1024, spec.num_kv_heads * spec.head_dim * 2,
+    )
+    if lora_rank > 0:
+        # 7 adapted linear projections/layer * 2 (A+B) * hidden * rank * 2B (BF16) * 1.25 padding
+        lora_bytes = total_layers * 14 * hidden * lora_rank * lora_slots * 2 * 1.25
+        lora_gib = lora_bytes / (1024 ** 3)
+    else:
+        lora_gib = 0.0
+
     vision_act_gib = 0.45 if (vision_tokens > 0 and spec.vision_encoder_params_b > 0) else 0.0
     runtime_overhead_gib = cuda_graph_reserve_gib + lora_gib + vision_act_gib
     kv_pool_gib = max(0.0, usable_gib - weights_gib - runtime_overhead_gib)
 
-    # K and V tensors across full-attention layers only
-    kv_bytes_per_token = int(
-        2 * spec.num_full_attn_layers * spec.num_kv_heads * spec.head_dim * DTYPE_BYTES[k_dtype]
-    )
+    # Exact KV bytes/token: DeepSeek MLA latent cache vs standard GQA K+V tensors
+    if spec.kv_lora_rank > 0:
+        kv_bytes_per_token = int(
+            spec.num_full_attn_layers
+            * (spec.kv_lora_rank + spec.qk_rope_head_dim)
+            * DTYPE_BYTES[k_dtype]
+        )
+    else:
+        kv_bytes_per_token = int(
+            2 * spec.num_full_attn_layers * spec.num_kv_heads * spec.head_dim * DTYPE_BYTES[k_dtype]
+        )
     linear_state_bytes = spec.num_linear_attn_layers * spec.linear_state_bytes_per_layer
     linear_state_mib = linear_state_bytes / (1024 ** 2)
 
     seq_tokens = prompt_tokens + vision_tokens + output_tokens
     shared_prompt = int((prompt_tokens + vision_tokens) * shared_prefix_ratio)
     unique_tokens = max(1, seq_tokens - shared_prompt)
-    # Account for PagedAttention block rounding fragmentation
+
+    # Account for PagedAttention block rounding AND reserve 1 shared prefix copy before dividing!
+    shared_paged_tokens = (
+        int(math.ceil(shared_prompt / block_size) * block_size) if shared_prompt > 0 else 0
+    )
     paged_tokens = int(math.ceil(unique_tokens / block_size) * block_size)
     full_paged_tokens = int(math.ceil(seq_tokens / block_size) * block_size)
 
+    shared_paged_mib = (shared_paged_tokens * kv_bytes_per_token) / (1024 ** 2)
     kv_mib_per_seq = (paged_tokens * kv_bytes_per_token) / (1024 ** 2)
     mem_mib_per_seq = kv_mib_per_seq + linear_state_mib
     kv_pool_mib = kv_pool_gib * 1024.0
-    max_conc = int(kv_pool_mib // mem_mib_per_seq) if mem_mib_per_seq > 0 else 0
+    remaining_kv_pool_mib = kv_pool_mib - shared_paged_mib
+
+    if remaining_kv_pool_mib < 0.0 or mem_mib_per_seq <= 0.0:
+        max_conc = 0
+    else:
+        max_conc = int(remaining_kv_pool_mib // mem_mib_per_seq)
 
     unshared_mib = (full_paged_tokens * kv_bytes_per_token) / (1024 ** 2)
-    prefix_savings_mib = max(0.0, (unshared_mib - kv_mib_per_seq) * max(0, max_conc - 1))
+    if max_conc >= 1 and shared_paged_mib > 0.0:
+        prefix_savings_mib = max(
+            0.0, (max_conc * unshared_mib) - (shared_paged_mib + max_conc * kv_mib_per_seq),
+        )
+    else:
+        prefix_savings_mib = 0.0
 
     warnings: list[str] = []
     if kv_pool_gib <= 0.5:
         warnings.append('insufficient_kv_headroom_consider_quantization_or_shorter_context')
+    if shared_paged_mib > kv_pool_mib and shared_paged_mib > 0.0:
+        warnings.append('shared_prefix_exceeds_kv_pool_oom_risk')
     if shared_prefix_ratio > 0 and lora_rank > 0 and vision_tokens > 0:
         warnings.append(
             'multimodal_lora_prefix_cache_drift_risk_use_deterministic_mode_for_audits'
@@ -183,4 +450,7 @@ def plan_capacity(
         recommended_deterministic_seqs=rec_det,
         recommended_throughput_seqs=rec_thr,
         warnings=tuple(warnings),
+        shared_prefix_mib=round(shared_paged_mib, 3),
+        lora_overhead_gib=round(lora_gib, 4),
+        arch_family=spec.arch_family,
     )

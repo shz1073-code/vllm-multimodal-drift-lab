@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-multimodal-drift-lab"
-version = "0.7.0"
-description = "vLLM serving infra toolkit: async SSE TTFT/TPOT/Goodput benchmarker, hybrid KV-cache capacity planner, and multimodal LoRA 2x2 drift attribution"
+version = "0.8.0"
+description = "Multimodal LLM serving stability toolkit: single-factor causal drift dissection, confidence-bounded stability routing, HF-config hybrid/MLA/MoE KV planner, and async SSE benchmarker"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
@@ -22,6 +22,8 @@ mm-drift-lab = "mm_drift_lab.cli:main"
 [tool.setuptools.packages.find]
 include = ["mm_drift_lab*"]
 
+[tool.setuptools.package-data]
+mm_drift_lab = ["py.typed", "configs/**/*.json", "configs/vllm_lora_splitk1_4090/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]

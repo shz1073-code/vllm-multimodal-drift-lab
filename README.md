@@ -4,128 +4,122 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![CI](https://github.com/shz1073-code/vllm-multimodal-drift-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/shz1073-code/vllm-multimodal-drift-lab/actions)
 
-**Single-GPU AI serving infrastructure toolkit: hybrid KV-cache/linear-state capacity planner, zero-dependency async OpenAI SSE TTFT/TPOT/Goodput benchmarker, `split_k=1` Triton LoRA audits, and 2x2 multimodal drift attribution.**
+> **Can I accelerate multimodal LLM inference without silently changing behavior?**
+
+`vllm-multimodal-drift-lab` is a pure-CPU-testable serving stability toolkit for vLLM and multimodal VLMs: single-factor causal drift dissection, confidence-bounded stability routing, Hugging Face `config.json` KV-cache & hybrid linear-state planning, and zero-dependency async OpenAI SSE benchmarking.
 
 <p align="center">
-  <img src="assets/serving_kv_budget_comparison.png" alt="Single-GPU Hybrid KV Capacity Planner and Serving Infra Workflow" width="100%">
+  <img src="assets/v8_serving_causal_dissection.png" alt="Real Qwen3.5-4B Causal Precision x Batching Drift Dissection on RTX 4090" width="100%">
 </p>
 
-## What's Inside (`v0.5.0`)
+## Real `Qwen3.5-4B` Precision x Batching Causal Dissection (`v0.8.0`, RTX 4090, `n=64` 8-Frame Clips)
 
-1. **Hybrid KV-Cache & Linear-State Capacity Planner (`mm_drift_lab/serving/kv_planner.py`)**: analytically computes exact paged KV bytes/token, fixed recurrent state for hybrid linear-attention models (e.g., `Qwen3.5-4B`'s 24 linear + 8 full GQA layers), LoRA slot overhead, and vision encoder activation budgets before spinning up a GPU. Flags OOM configs and multimodal LoRA prefix-caching drift risks upfront.
-2. **Zero-Dependency Async OpenAI SSE Load Benchmarker (`mm_drift_lab/serving/sse_bench.py`)**: pure-`asyncio` client targeting `/v1/chat/completions` (`stream=True`) that records P50/P95/P99 **TTFT**, **TPOT**, **ITL**, end-to-end latency, aggregate `tok/s`, and **SLA Goodput** — plus a built-in `MockSSEServer` for deterministic CI smoke tests (`bench-demo`).
-3. **2x2 Multimodal LoRA Serving Drift Attribution (`mm_drift_lab/serving/drift.py`, `vllm_worker.py`, `audit_vllm_lora.py`)**: custom RTX 4090 `split_k=1` Triton LoRA SHRINK overrides, startup GPU buffer verification RPC, fail-closed HTTP 400 guards against text-only calls on multimodal LoRAs, and factorial drift isolation.
+A controlled $2 \times 3$ factorial dissection (`vision_dtype ∈ {fp32, bf16}` × `batch_size ∈ {1, 2, 4}`) on frozen `Qwen3.5-4B` + LoRA reveals that **logit drift and GPU throughput decouple cleanly**:
+
+| Serving Cell | Vision Dtype | Batch | `max\|Δz\|` | `mean\|Δz\|` | Top-1 Flips | Macro-F1 | End-to-End Speed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `fp32_b1` (Reference) | FP32 | 1 | `0.0000` | `0.0000` | `0/64 (0.0%)` | `0.2315` | `4.82 clip/s` |
+| **`fp32_b4` (Pareto Winner)** | **FP32** | **4** | **`0.4336`** | **`0.0486`** | **`0/64 (0.0%)`** | **`0.2315`** | **`6.08 clip/s (+26.1%)`** |
+| `bf16_b1` | BF16 | 1 | `0.9736` | `0.1655` | `3/64 (4.7%)` | `0.2138` (`-1.77 pp`) | `5.33 clip/s` |
+| `bf16_b4` | BF16 | 4 | `0.9762` | `0.1542` | `2/64 (3.1%)` | `0.2147` (`-1.67 pp`) | `6.88 clip/s` |
+
+- **2x2 Main-Effect Attribution**: switching the visual encoder `FP32 -> BF16` causes **87.9% of logit drift** (`+0.1356` vs. `+0.0187` for batching, **7.3x larger**), while LLM batching `b=1 -> 4` drives **98.9% of LLM throughput gain** (`+2.59 clip/s`, **92x larger** than vision precision) with **`0/64` flips** under FP32 vision.
+- **Selective-Precision Pareto Rule**: single-pass `fp32_b4` strictly Pareto-dominates both `bf16_b1` (`+14.2%` faster, `0%` vs. `4.7%` flips, `+1.77 pp` F1) and two-tier margin-gated re-execution (`bf16_b4 -> fp32_b1`, `5.84 clip/s` at `1.6%` flips or `4.02 clip/s` at `0%` flips).
+
+## Core Modules (`v0.8.0`)
+
+1. **Single-Factor Causal Drift Dissector (`mm_drift_lab/serving/causal_dissector.py`)**: backend-agnostic `ProbeBackend` protocol with explicit observability levels (`blackbox`, `logits`, `activations`), exact softmax `logit_kl`, `logit_linf`, `rel_l2`, per-layer local operator injection, saved JSON receipts, and `analyze_receipts()` root-cause synthesis.
+2. **Confidence-Bounded Stability Router (`mm_drift_lab/serving/stability_router.py`)**: selects `argmax LCB(Goodput)` subject to verified `UCB(Drift) <= max_drift`, P95 TTFT/TPOT SLA bounds, VRAM caps, and deployment scope (`request` vs. `worker`), or returns explicit `ABSTAIN` with per-policy violations plus the non-dominated Pareto frontier.
+3. **HF-Config KV-Cache & Hybrid State Planner (`mm_drift_lab/serving/kv_planner.py`)**: auto-parses Hugging Face `config.json` (`--hf-config`) across GQA, hybrid linear-attention (`Qwen3.5`), DeepSeek MLA (`kv_lora_rank`), sparse MoE, and VLM towers; models FP32 recurrent state, shared-prefix OOM reservation, and layer/hidden-scaled LoRA memory.
+4. **Zero-Dependency Async OpenAI SSE Benchmarker (`mm_drift_lab/serving/sse_bench.py`)**: pure-`asyncio` `/v1/chat/completions` client handling HTTP/1.1 `Transfer-Encoding: chunked`, `reasoning_content` and `tool_calls` deltas, authoritative `stream_options.include_usage` accounting, open-loop Poisson arrivals (`--qps`), multimodal base64 image payloads, and an in-process `MockSSEServer`.
+5. **2x2 Drift Attribution & `split_k=1` Worker Guard (`mm_drift_lab/serving/drift_attribution.py`, `vllm_worker.py`, `audit_vllm_lora.py`)**: schema-agnostic nested JSON diffing (`compare_structured_outputs`), orthogonal 2x2 factorial drift math, bundled RTX 4090 `split_k=1` Triton SHRINK JSON, startup GPU audit RPC, and fail-closed HTTP 400 image/adapter guards.
 
 ---
 
 ## Core Serving Finding (RTX 4090, BF16, `temperature=0`, `seed=42`, `split_k=1`)
 
-When serving a multimodal VLM with LoRA adapters in vLLM, turning on performance flags silently alters structured JSON outputs — even after pinning `temperature=0`, `seed=42`, `mm_processor_cache_gb=0`, and overriding Triton LoRA shrink kernels to `split_k=1`.
+Enabling serving optimizations on a multimodal LoRA VLM silently changes structured JSON outputs even with greedy decoding, fixed seed, `mm_processor_cache_gb=0`, and `split_k=1` Triton SHRINK overrides (`4` unique request IDs × `4` repeats = `16` requests/cell, concurrency `4`):
 
 <p align="center">
   <img src="assets/serving_drift_2x2.png" alt="2x2 vLLM Serving Drift Attribution and Scaling" width="100%">
 </p>
 
-| Config | `max_num_seqs` | `prefix_caching` | Throughput (`req/min`) | Decode (`tok/s`) | Motion-Slot Match | Drift vs. Cell 1 |
+| Config | `max_num_seqs` | `prefix_caching` | Throughput (`req/min`) | Exact Text | Motion-Slot Match | Drift vs. Cell 1 |
 |---|---:|---|---:|---:|---:|---|
-| **Cell 1 (Deterministic)** | 1 | `False` | 36.5 – 40.8 | 56.4 – 63.1 | **100.0%** | Baseline |
-| **Cell 2 (Batch Only)** | 4 | `False` | 93.9 (`2.3x`) | 138.0 | 75.0% | `-25.0 pp` |
-| **Cell 3 (Prefix Only)** | 1 | `True` | 41.7 – 46.7 | 61.3 – 68.7 | **25.0%** | **`-75.0 pp` (dominant)** |
-| **Cell 4 (Both On)** | 4 | `True` | 127.4 (`3.1x`) | 181.7 | 37.5% | `-62.5 pp` |
-| **High-Concurrency Peak** | 8 (`C=8`) | `True` | **178.2 (`4.88x`)** | **259.8** | — | Max throughput |
+| **Cell 1 (Deterministic)** | 1 | `False` | 40.83 | **100.00%** | **100.0%** | Baseline |
+| **Cell 2 (Batch Only)** | 4 | `False` | 93.91 (`2.30x`) | 31.25% | 75.0% | `-25.0 pp` |
+| **Cell 3 (Prefix Only)** | 1 | `True` | 46.73 (`1.14x`) | 25.00% | **25.0%** | **`-75.0 pp` (dominated)** |
+| **Cell 4 (Both On)** | 4 | `True` | 127.42 (`3.12x`) | 43.75% | 37.5% | `-62.5 pp` |
+| **High-Concurrency Peak** | 8 (`C=8`) | `True` | **178.2 (`4.36x` vs. `C=4`; `4.88x` vs. `C=1` `36.51`)** | — | — | Max throughput |
 
-**Practical takeaway:** **`enable_prefix_caching=True` causes 3x more semantic drift (`-75 pp`) than `max_num_seqs=4` continuous batching (`-25 pp`)**. Keep `--mode deterministic` (`seq=1, prefix=off`) for evals and audits, and expose `--max-sequences` and `--prefix-caching on|off` independently.
+**Takeaway:** `enable_prefix_caching=True` induces **3x more semantic drift (`-75 pp`)** than `max_num_seqs=4` batching (`-25 pp`) while being Pareto-dominated on goodput. Isolate audit/eval traffic onto a deterministic worker (`seq=1, prefix=off`).
 
-### `v0.6.0` Supplement: 32-Layer `Qwen3.5-4B` Transformers Reference Drift Probe
+### Causal Dissection on `Qwen3.5-4B` ([full report](docs/v7_qwen_hybrid_drift_causal.md))
 
-To inspect layer-by-layer numerical behavior independently of vLLM, we instrumented all 32 decoder layers (`24 linear_attention` + `8 full_attention`) of `Qwen3.5-4B` in a **Hugging Face Transformers BF16 SDPA reference probe** across 6 real video trajectories with identical active tokens (*note: this is a Transformers reference observation, not a measured vLLM runtime defect*):
-
-- **Split prefix-cache decode** (`chunk_gated_delta_rule` -> `fused_recurrent_gated_delta_rule`): linear-layer mean rel-L2 `2.27%`, full-layer mean `2.37%`, final `L31` `3.17%`, next-token `KL = 0.00141`, Top-1 preserved `6/6`.
-- **Mixed-padding `batch=4` (measured on aligned left-padded row 3)**: linear-layer mean rel-L2 `3.98%`, full-layer mean `4.42%`, final `L31` `8.88%`, next-token `KL = 0.00664` (`Linf = 1.294`), Top-1 preserved `6/6`.
+Isolating every factor on `Qwen3.5-4B` (32 layers: 24 Gated-DeltaNet + 8 full attention; Transformers 5.19.0 PyTorch fallback SDPA backend, `N = 24` dev videos across 7 unseen rigs; `N = 12` precision arms; `N = 6` full-FP32 closure) falsified our initial Gated-DeltaNet state hypothesis:
 
 <p align="center">
-  <img src="assets/v6_p3_verifier_grad_and_qwen32l.png" alt="Verifier Gradient Alignment and Qwen3.5-4B 32-Layer BF16 Reference Drift Profile" width="100%">
+  <img src="assets/v7_qwen_hybrid_drift_causal.png" alt="Qwen3.5-4B Single-Factor Causal Drift Dissection and FP32 Closure" width="100%">
 </p>
 
-### `v0.7.0` Causal Dissection: Vision Batching Dominates & Gated-DeltaNet State Is Already FP32 ([full report](docs/v7_qwen_hybrid_drift_causal.md))
+- **Vision encoder batching (`V2_vision_only`) dominates (>2x every LM factor):** batching only the BF16 vision tower (`b=4`, LM `b=1`) yields **`10.44%` final rel-L2 drift (`66.7%` Top-1)** vs. `4.84%–5.13%` (`83.3%–87.5%` Top-1) for LM batching (`F1`), left-padding (`F2`), and split-cache decode (`F3b`), while parity (`R1`) and cache-alloc (`F3a`) stay at `0.000%` (`100%` Top-1).
+- **Gated-DeltaNet chunk vs. recurrent state is NOT the culprit:** identical-input replay differs by only `2.6e-7`–`9.5e-6` (PyTorch fallback state is already FP32); forcing sequential recurrence costs `9.15x` latency (`103.2 -> 944.6 ms`) with minimal drift reduction. Per-layer local injection shows `full_attention` (`0.642%` F1) injects `1.5x–1.9x` more local BF16 error per layer than `linear_attention` (`0.429%`).
+- **FP32 precision closure:** promoting the vision tower to FP32 cuts visual-embedding batch drift **391x (`4.72% -> 0.012%`)** with `100%` internal batch Top-1 consistency (shifting single-sample logits vs. BF16 by `KL = 0.0221`), and full-model FP32 collapses all five drifts to `0.0005%–0.0034%` (`100%` Top-1).
 
-Separating every serving factor independently on `Qwen3.5-4B` (Transformers 5.19.0 PyTorch fallback SDPA backend, `N = 24` dev videos across 7 unseen rigs; `N = 12` precision arms; `N = 6` full-FP32 closure; `N = 1` operator replay / local 32-layer injection / latency) falsified our earlier Gated-DeltaNet hypothesis:
-
-<p align="center">
-  <img src="assets/v7_qwen_hybrid_drift_causal.png" alt="V7-3 Qwen3.5-4B Single-Factor Causal Drift Dissection and FP32 Closure" width="100%">
-</p>
-
-- **Gated-DeltaNet operator myth busted**: replaying `torch_chunk_gated_delta_rule` vs `torch_recurrent_gated_delta_rule` on identical inputs (`L00, L16, L30`) differs by only **`2.60e-7`–`9.48e-6`** output rel-L2 (`1.17e-6`–`1.91e-6` state rel-L2; PyTorch fallback state is already FP32). Forcing sequential recurrence on both paths (`P6`) increases latency **9.15× (`103.2 -> 944.6 ms`)** with minimal drift reduction (`5.32% -> 4.64%`).
-- **Vision encoder batching (`V2_vision_only`) is >2× larger than every LM factor**: batching only the BF16 vision encoder (`b=4`, LM `b=1`) yields **`10.44%` final drift (`66.7%` Top-1, `N=24`)**, versus `4.84%–5.13%` (`83.3%–87.5%` Top-1) for LM batching (`F1`), left-padding (`F2`), and split-cache decode (`F3b`), while parity (`R1`) and cache-alloc (`F3a`) controls stay at `0.000%` (`100%` Top-1).
-- **Distributed BF16 rounding & FP32 closure**: controlled single-layer injection shows `full_attention` (`0.642%` F1 / `0.329%` F2) injects **1.5×–1.9×** more local error per layer than `linear_attention` (`0.429%` / `0.169%`), while MLP injects `0.393%` under F1 and `0.000%` under F2. Converting only the vision encoder to FP32 cuts visual-embedding batch drift **391× (`4.72% -> 0.012%`)** and achieves **`100%` internal batch Top-1 consistency** (`N=12`, though shifting single-sample logits vs BF16 by `KL = 0.0221`), and full-model FP32 (`N=6`) collapses all five drifts to **`0.0005%–0.0034%` (`100%` Top-1)**. (*All v0.7.0 findings are Transformers fallback observations; fused FLA/vLLM serving latency tradeoffs require separate benchmarking.*)
+<details>
+<summary><b>Earlier 32-layer BF16 SDPA reference profile (`v0.6.0`)</b></summary>
+<br>
+<img src="assets/v6_p3_verifier_grad_and_qwen32l.png" alt="Qwen3.5-4B 32-Layer BF16 Reference Drift Profile" width="95%">
+</details>
 
 ---
 
 ## Try It in 30 Seconds (No GPU Needed)
 
-All capacity planning, SSE load benchmarking (via offline mock server), `split_k=1` JSON audits, drift math, and temporal decoders run on pure CPU:
-
 ```bash
-git clone https://github.com/shz1073-code/vllm-multimodal-drift-lab.git
-cd vllm-multimodal-drift-lab
 pip install -e ".[dev]"
 
-# 1. Size paged KV-cache & hybrid recurrent state for 24 GB GPU
-python -m mm_drift_lab.cli kv-plan --preset qwen35-4b --vram-gb 24 --kv-dtype fp8 --lora-rank 16
+# 1. Size paged KV-cache & hybrid state (--model or --preset, --vram-gb or --vram-gib, or --hf-config)
+mm-drift-lab kv-plan --model qwen35-4b --vram-gb 24 --kv-dtype fp8 --lora-rank 16
+mm-drift-lab kv-plan --hf-config /path/to/hf/config.json --vram-gib 80 --weight-dtype fp8
 
-# 2. Run offline async SSE TTFT / TPOT / ITL / SLA Goodput benchmark
-python -m mm_drift_lab.cli bench-demo --requests 12 --concurrency 4
+# 2. Run single-factor causal drift dissection + aggregate receipts
+mm-drift-lab dissect-demo --samples 12
+mm-drift-lab analyze-receipts
 
-# 3. Benchmark a live OpenAI-compatible vLLM endpoint
-python -m mm_drift_lab.cli bench --url http://127.0.0.1:8000/v1/chat/completions \
-  --model Qwen/Qwen3.5-4B --requests 32 --concurrency 8 --ttft-sla-ms 300 --tpot-sla-ms 35
+# 3. Route to a confidence-bounded serving policy (or ABSTAIN with exact violations)
+mm-drift-lab route-plan --max-drift 0.20 --max-vram-gib 16
 
-# 4. Audit Triton LoRA split_k=1 config + run tests
-python -m mm_drift_lab.cli audit-shrink configs/vllm_lora_splitk1_4090/NVIDIA_GeForce_RTX_4090_SHRINK.json
+# 4. Run offline async SSE TTFT / TPOT / ITL / SLA Goodput benchmark (or target live vLLM with --qps)
+mm-drift-lab bench-demo --requests 12 --concurrency 4
+
+# 5. Verify bundled RTX 4090 Triton split_k=1 config + run tests
+mm-drift-lab audit-shrink
 pytest tests -q
 ```
 
-### Launching the GPU vLLM Worker with Startup `split_k=1` RPC Audit
+### Launching the GPU vLLM Worker with Startup `split_k=1` Audit RPC
 
 ```bash
-export VLLM_TUNED_CONFIG_FOLDER="$(pwd)/configs/vllm_lora_splitk1_4090"
+export VLLM_TUNED_CONFIG_FOLDER="$(pwd)/mm_drift_lab/configs/vllm_lora_splitk1_4090"
 
-# Cell 1: Deterministic reference (fails fast at startup if split_k=1 is not active)
+# Cell 1: Deterministic audit worker (fails fast if split_k=1 is inactive)
 python -m mm_drift_lab.serving.vllm_worker \
   --mode deterministic --max-sequences 1 --prefix-caching off \
   --model-path /path/to/local/vlm --image-root /path/to/allowed/images --port 8770
 
-# Cell 2: 2.3x throughput without prefix-cache drift
+# Cell 2: 2.3x throughput with multi-LoRA without prefix-cache drift
 python -m mm_drift_lab.serving.vllm_worker \
   --mode throughput --max-sequences 4 --prefix-caching off \
+  --adapter desc_lora:vision_adapter:/path/to/lora \
   --model-path /path/to/local/vlm --image-root /path/to/allowed/images --port 8770
 ```
 
----
+## Companion Repositories
 
-## Frozen-Vision Video Benchmarks (Single RTX 4090)
-
-This repo also bundles the lightweight frozen-vision temporal toolkit extracted from [Interventional-X](https://github.com/shz1073-code/interventional-x):
-
-- **Unsupervised Per-Video Rig Centering** (`mm_drift_lab/vision/rig_centering.py`): stripping static camera background lifts unseen-rig classification Macro-F1 from **44.81% -> 48.81%** (`p = 1.41e-4`, `0.74 GiB` VRAM vs. `8.64 GiB` / `23.26%` for 4B end-to-end LoRA).
-- **Long-Video Action Detection**: an ActionFormer-lite 1D multi-scale detector over video-centered frozen features reaches **24.09% `mAP@0.3`**, **10.35% `mAP@0.5` (`2.17x`)**, and **1.63% `mAP@0.7` (`6.52x`)** vs. sliding-window `15.43% / 4.77% / 0.25%`.
-- **GRPO Reward-Hacking Diagnostics** (`mm_drift_lab/vision/rl_diagnostics.py`): catches majority-class collapse (`class_5` surge `+5.49 pp`, worst dev F1 `-8.90 pp`) and provides variance-free Dr.GRPO weighting.
-
-<details>
-<summary><b>More figures: ActionFormer-lite, 34-point Pareto curve &amp; GRPO reward-hacking curves</b></summary>
-<br>
-<img src="assets/p3b_actionformer_vs_p1b.png" alt="ActionFormer-lite vs Sliding Window" width="95%">
-<br><br>
-<img src="assets/accuracy_latency_pareto.png" alt="Accuracy Latency Pareto" width="95%">
-<br><br>
-<img src="assets/grpo_reward_hacking_curves.png" alt="GRPO Reward Hacking" width="95%">
-</details>
-
-## Related AI Infra Repositories
-
-- **[agent-eval-harness](https://github.com/shz1073-code/agent-eval-harness)** — Zero-dependency eval & execution infra: SHA-256 verified `RunLedger`/`ReleaseGate`, contamination firewall, and SQLite WAL `LeaseQueue`.
-- **[video-verifier-kit](https://github.com/shz1073-code/video-verifier-kit)** — CPU-first 3-tier video verifier funnel, expected-logit VLM de-saturation, position-bias audit, and GRPO/DPO reward diagnostics.
-- **[Interventional-X](https://github.com/shz1073-code/interventional-x)** — Full multimodal fluoroscopy video & medical agent stack.
+- **[agent-eval-harness](https://github.com/shz1073-code/agent-eval-harness)** — Zero-dependency Python stdlib eval, anytime-valid sequential release gates, judge calibration, and replay debugging.
+- **[video-verifier-kit](https://github.com/shz1073-code/video-verifier-kit)** — Verifier calibration, unbiased policy-gradient variance reduction (`Inclusion-PG`), and streaming doubly robust estimators.
+- **[Interventional-X](https://github.com/shz1073-code/interventional-x)** — Flagship multimodal medical video & agent case study proving all three companion libraries under stress.
 
 ## License
 

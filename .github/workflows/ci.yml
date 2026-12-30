@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11"]
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,8 +27,11 @@ jobs:
         run: python scripts/check_release_hygiene.py
       - name: Pure-CPU unit test suite
         run: pytest tests -q
-      - name: CLI offline demo smoke tests
+      - name: CLI offline smoke tests
         run: |
-          python -m mm_drift_lab.cli demo
-          python -m mm_drift_lab.cli kv-plan --preset qwen35-4b --vram-gib 24
-          python -m mm_drift_lab.cli bench-demo --concurrency 4 --requests 8
+          mm-drift-lab demo
+          mm-drift-lab dissect-demo
+          mm-drift-lab route-plan
+          mm-drift-lab kv-plan --model qwen35-4b --vram-gb 24
+          mm-drift-lab bench-demo --concurrency 4 --requests 8
+          mm-drift-lab analyze-receipts

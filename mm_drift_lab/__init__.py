@@ -1,1 +1,120 @@
-"""Multimodal vLLM serving drift & temporal Pareto lab."""
+"""vLLM Multimodal Drift Lab: serving stability, causal dissection, KV planning, and SSE bench."""
+from __future__ import annotations
+
+from mm_drift_lab.serving import (
+    audit_vllm_lora,
+    causal_dissector,
+    drift_attribution,
+    kv_planner,
+    sse_bench,
+    stability_router,
+    vllm_worker,
+)
+from mm_drift_lab.serving.audit_vllm_lora import AuditWorkerExtension, validate_tuned_shrink_json
+from mm_drift_lab.serving.causal_dissector import (
+    CAPABILITY_LEVELS,
+    STANDARD_FACTORS,
+    CausalDriftDissector,
+    DissectionReport,
+    FactorObservation,
+    FactorSummary,
+    ProbeBackend,
+    SyntheticHybridBackend,
+    analyze_receipts,
+    logit_kl,
+    logit_linf,
+    rel_l2,
+    schema_disagreement,
+    top1_agreement,
+)
+from mm_drift_lab.serving.drift_attribution import (
+    compare_load,
+    compare_structured_outputs,
+    orthogonal_effects,
+    rtx4090_reference_matrix,
+)
+from mm_drift_lab.serving.kv_planner import (
+    PRESETS,
+    CapacityPlan,
+    ModelArchSpec,
+    plan_capacity,
+    spec_from_hf_config,
+)
+from mm_drift_lab.serving.sse_bench import (
+    MockSSEServer,
+    RequestTrace,
+    run_offline_bench_demo,
+    run_sse_benchmark,
+    summarize_traces,
+)
+from mm_drift_lab.serving.stability_router import (
+    PolicyAuditResult,
+    RoutingDecision,
+    ServingPolicyProfile,
+    StabilityConstraint,
+    StabilityRouter,
+    default_rtx4090_policy_profiles,
+    pareto_frontier,
+)
+from mm_drift_lab.serving.vllm_worker import (
+    Worker,
+    WorkerConfig,
+    build_app,
+    prepare_messages,
+    select_model,
+)
+
+__version__ = '0.8.0'
+
+__all__ = [
+    '__version__',
+    'audit_vllm_lora',
+    'causal_dissector',
+    'drift_attribution',
+    'kv_planner',
+    'sse_bench',
+    'stability_router',
+    'vllm_worker',
+    'AuditWorkerExtension',
+    'validate_tuned_shrink_json',
+    'CAPABILITY_LEVELS',
+    'STANDARD_FACTORS',
+    'CausalDriftDissector',
+    'DissectionReport',
+    'FactorObservation',
+    'FactorSummary',
+    'ProbeBackend',
+    'SyntheticHybridBackend',
+    'analyze_receipts',
+    'logit_kl',
+    'logit_linf',
+    'rel_l2',
+    'schema_disagreement',
+    'top1_agreement',
+    'compare_load',
+    'compare_structured_outputs',
+    'orthogonal_effects',
+    'rtx4090_reference_matrix',
+    'PRESETS',
+    'CapacityPlan',
+    'ModelArchSpec',
+    'plan_capacity',
+    'spec_from_hf_config',
+    'MockSSEServer',
+    'RequestTrace',
+    'run_offline_bench_demo',
+    'run_sse_benchmark',
+    'summarize_traces',
+    'PolicyAuditResult',
+    'RoutingDecision',
+    'ServingPolicyProfile',
+    'StabilityConstraint',
+    'StabilityRouter',
+    'default_rtx4090_policy_profiles',
+    'pareto_frontier',
+    'Worker',
+    'WorkerConfig',
+    'build_app',
+    'prepare_messages',
+    'select_model',
+]

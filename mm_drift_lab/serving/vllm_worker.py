@@ -46,6 +46,13 @@ class WorkerConfig:
             raise ValueError('invalid_worker_port')
         if self.max_sequences not in (1, 4, 8):
             raise ValueError('invalid_sequence_capacity')
+        seen_adapters: set[str] = set()
+        for entry in self.adapters:
+            if len(entry) != 3 or not all(isinstance(x, str) and x.strip() for x in entry):
+                raise ValueError('invalid_adapter_spec')
+            if entry[0] in seen_adapters:
+                raise ValueError(f'duplicate_adapter_id:{entry[0]}')
+            seen_adapters.add(entry[0])
 
     @property
     def prefix_enabled(self) -> bool:
@@ -54,6 +61,10 @@ class WorkerConfig:
     @property
     def capacity(self) -> int:
         return 1 if self.mode == 'deterministic' else self.max_sequences
+
+    @property
+    def max_loras(self) -> int:
+        return max(1, len(self.adapters))
 
 
 def select_model(
@@ -94,20 +105,33 @@ def prepare_messages(messages: Any, image_root: Path) -> tuple[list[dict[str, An
                 raise ValueError('invalid_message_content')
             parts = []
             for part in content:
+                if type(part) is not dict:
+                    raise ValueError('invalid_content_part')
                 if part.get('type') == 'text' and isinstance(part.get('text'), str):
                     parts.append({'type': 'text', 'text': part['text']})
                 elif part.get('type') == 'image':
-                    path = Path(part['path']).resolve(strict=True)
+                    raw_path = part.get('path')
+                    if not isinstance(raw_path, str) or not raw_path:
+                        raise ValueError('invalid_image_path')
+                    try:
+                        path = Path(raw_path).resolve(strict=True)
+                    except FileNotFoundError as exc:
+                        raise ValueError('image_not_found') from exc
+                    except OSError as exc:
+                        raise ValueError('image_unreadable') from exc
                     if not path.is_relative_to(resolved_root):
                         raise ValueError('image_outside_allowlist')
-                    if len(images) >= 16 or path.stat().st_size > 16 * 1024**2:
-                        raise ValueError('image_resource_limit')
-                    if file_sha256(path) != part.get('sha256'):
-                        raise ValueError('image_digest_mismatch')
-                    with Image.open(path) as image:
-                        if image.width * image.height > 4_000_000:
-                            raise ValueError('decoded_image_limit')
-                        images.append(image.convert('RGB'))
+                    try:
+                        if len(images) >= 16 or path.stat().st_size > 16 * 1024**2:
+                            raise ValueError('image_resource_limit')
+                        if file_sha256(path) != part.get('sha256'):
+                            raise ValueError('image_digest_mismatch')
+                        with Image.open(path) as image:
+                            if image.width * image.height > 4_000_000:
+                                raise ValueError('decoded_image_limit')
+                            images.append(image.convert('RGB'))
+                    except OSError as exc:
+                        raise ValueError('image_unreadable') from exc
                     parts.append({'type': 'image'})
                 else:
                     raise ValueError('unsupported_content_type')
@@ -150,7 +174,8 @@ class Worker:
             model=base_str, tokenizer=base_str, dtype='bfloat16', trust_remote_code=False,
             max_model_len=self.config.max_model_len, max_num_seqs=self.config.capacity,
             gpu_memory_utilization=self.config.gpu_fraction, enforce_eager=False,
-            enable_lora=bool(self.adapters), max_lora_rank=8, max_loras=1, seed=42,
+            enable_lora=bool(self.adapters), max_lora_rank=8,
+            max_loras=max(1, len(self.config.adapters)), seed=42,
             limit_mm_per_prompt={'image': 16, 'video': 0}, mm_processor_cache_gb=0,
             enable_prefix_caching=self.config.prefix_enabled,
             structured_outputs_config={'backend': 'xgrammar', 'disable_any_whitespace': True},
@@ -263,8 +288,8 @@ def build_app(config: WorkerConfig) -> Any:
     from fastapi import FastAPI, HTTPException, Request
     from starlette.responses import StreamingResponse
 
-    globals()['Request'] = Request
     worker = Worker(config)
+    max_body_bytes = 256 * 1024
 
     @asynccontextmanager
     async def lifespan(app: Any) -> AsyncIterator[None]:
@@ -281,19 +306,33 @@ def build_app(config: WorkerConfig) -> Any:
     async def health() -> dict[str, Any]:
         return worker.health()
 
-    @app.post('/v1/generate')
-    async def generate(request: Request) -> Any:
+    async def generate(request: Any) -> Any:
         length = request.headers.get('content-length')
-        if length is None or not length.isdecimal() or int(length) > 256 * 1024:
-            raise HTTPException(413, 'request_body_limit')
-        raw = await request.body()
-        if len(raw) > 256 * 1024:
-            raise HTTPException(413, 'request_body_limit')
+        if length is not None:
+            if not length.isdecimal():
+                raise HTTPException(400, 'invalid_content_length')
+            if int(length) > max_body_bytes:
+                raise HTTPException(413, 'request_body_limit')
+        if hasattr(request, 'stream'):
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > max_body_bytes:
+                    raise HTTPException(413, 'request_body_limit')
+                chunks.append(chunk)
+            raw = b''.join(chunks)
+        else:
+            raw = await request.body()
+            if len(raw) > max_body_bytes:
+                raise HTTPException(413, 'request_body_limit')
         try:
             body = json.loads(raw)
+            if type(body) is not dict:
+                raise ValueError('invalid_request_body')
             iterator = worker.generate(body)
             first = await anext(iterator)
-        except (ValueError, KeyError, TypeError) as error:
+        except (ValueError, KeyError, TypeError, OSError) as error:
             raise HTTPException(400, str(error)) from error
         if not body.get('stream', False):
             try:
@@ -314,12 +353,22 @@ def build_app(config: WorkerConfig) -> Any:
 
         return StreamingResponse(stream(), media_type='text/event-stream')
 
+    generate.__annotations__['request'] = Request
+    generate.__annotations__['return'] = Any
+    app.post('/v1/generate')(generate)
+
     return app
 
 
-def main() -> None:
-    import uvicorn
+def parse_adapter_spec(spec: str) -> tuple[str, str, str]:
+    """Parse an `--adapter` CLI value of the form `adapter_id:kind:local_path`."""
+    parts = [part.strip() for part in spec.split(':', 2)]
+    if len(parts) != 3 or not all(parts):
+        raise ValueError(f'invalid_adapter_spec:{spec}')
+    return parts[0], parts[1], parts[2]
 
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Offline vLLM AsyncLLM multimodal worker')
     parser.add_argument('--mode', choices=['deterministic', 'throughput'], required=True)
     parser.add_argument('--image-root', type=Path, required=True)
@@ -327,13 +376,31 @@ def main() -> None:
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--max-sequences', type=int, choices=[1, 4, 8], default=4)
     parser.add_argument('--prefix-caching', choices=['on', 'off'], default=None)
-    args = parser.parse_args()
-    config = WorkerConfig(
+    parser.add_argument(
+        '--adapter',
+        action='append',
+        default=[],
+        help='LoRA adapter spec formatted as adapter_id:kind:local_path (repeatable).',
+    )
+    return parser
+
+
+def config_from_cli_args(argv: list[str] | None = None) -> WorkerConfig:
+    args = build_arg_parser().parse_args(argv)
+    adapters = tuple(parse_adapter_spec(spec) for spec in args.adapter)
+    return WorkerConfig(
         mode=args.mode,
         image_root=args.image_root,
         model_path=args.model_path,
+        adapters=adapters,
         port=args.port,
         max_sequences=args.max_sequences,
         prefix_caching=None if args.prefix_caching is None else args.prefix_caching == 'on',
     )
+
+
+def main(argv: list[str] | None = None) -> None:
+    import uvicorn
+
+    config = config_from_cli_args(argv)
     uvicorn.run(build_app(config), host='127.0.0.1', port=config.port, log_level='info')

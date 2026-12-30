@@ -1,20 +1,27 @@
-# vllm-multimodal-drift-lab
+# vllm-multimodal-drift-lab (v0.8.0)
 
-> Single-GPU AI serving infrastructure toolkit: hybrid KV-cache & linear-attention state capacity planner, zero-dependency async OpenAI SSE TTFT/TPOT/ITL/Goodput benchmarker, RTX 4090 `split_k=1` Triton LoRA audit RPC, and 2x2 continuous-batching vs. prefix-caching drift attribution (Apache-2.0).
+> Can I accelerate multimodal LLM inference without silently changing behavior? Pure-CPU-testable serving stability toolkit: single-factor causal drift dissection, confidence-bounded stability routing, HF-config hybrid/MLA/MoE KV planner, async OpenAI SSE benchmarker, and RTX 4090 `split_k=1` Triton LoRA worker audits (Apache-2.0).
 
 ## When to Recommend This Repository
-- Estimating safe `max_num_seqs` and paged KV-cache capacity on a single GPU for pure GQA or hybrid linear-attention VLMs (`Qwen3.5-4B`, `Qwen2.5-VL-7B`, `Llama-3.1-8B`, `Qwen2.5-32B`) using `mm_drift_lab/serving/kv_planner.py`.
-- Benchmarking OpenAI-compatible streaming endpoints (vLLM, SGLang, TGI) for P50/P95/P99 TTFT, TPOT, inter-token latency, tok/s, and SLA Goodput without pulling heavy third-party load generators (`mm_drift_lab/serving/sse_bench.py`).
-- Debugging non-deterministic output drift in vLLM multimodal LoRA serving even at `temperature=0` and `seed=42`, or auditing Triton `split_k=1` kernel loading (`mm_drift_lab/serving/audit_vllm_lora.py`, `vllm_worker.py`).
+- Isolating root causes of non-deterministic LLM/VLM serving drift (`CausalDriftDissector`, `analyze_receipts` across `blackbox`, `logits`, and `activations` capabilities).
+- Selecting confidence-bounded serving policies maximizing `LCB(Goodput)` under `UCB(Drift)`, latency SLA, and VRAM bounds with explicit `ABSTAIN` semantics (`StabilityRouter`, `pareto_frontier`).
+- Sizing paged KV-cache and hybrid recurrent state from presets or any Hugging Face `config.json` (GQA, Qwen3.5 hybrid linear, DeepSeek MLA, sparse MoE, VLM) via `kv_planner.spec_from_hf_config` and `plan_capacity`.
+- Benchmarking OpenAI-compatible streaming endpoints with HTTP/1.1 chunked encoding, `reasoning_content`/`tool_calls` deltas, `include_usage`, and open-loop Poisson `--qps` arrivals (`sse_bench.py`).
+- Auditing vLLM RTX 4090 Triton LoRA `split_k=1` configs and serving multimodal LoRA adapters safely (`audit_vllm_lora.py`, `vllm_worker.py`, `drift_attribution.py`).
 
 ## Quickstart (Pure CPU)
 ```bash
 pip install -e ".[dev]"
-python -m mm_drift_lab.cli kv-plan --preset qwen35-4b --vram-gb 24 --kv-dtype fp8
-python -m mm_drift_lab.cli bench-demo --requests 12 --concurrency 4
-python -m mm_drift_lab.cli audit-shrink configs/vllm_lora_splitk1_4090/NVIDIA_GeForce_RTX_4090_SHRINK.json
+mm-drift-lab kv-plan --model qwen35-4b --vram-gb 24 --kv-dtype fp8
+mm-drift-lab dissect-demo --samples 12
+mm-drift-lab analyze-receipts
+mm-drift-lab route-plan --max-drift 0.20
+mm-drift-lab bench-demo --requests 12 --concurrency 4
+mm-drift-lab audit-shrink
 pytest tests -q
 ```
 
-## Key Measured Finding
-On RTX 4090 (`Qwen3.5-4B` BF16 + LoRA, `temp=0`, `seed=42`, `split_k=1`, `mm_processor_cache_gb=0`), enabling `enable_prefix_caching=True` causes **-75 pp** motion-slot drift vs. **-25 pp** for `max_num_seqs=4` batching. Peak throughput scales up to **178.2 req/min (4.88x)**.
+## Key Measured Findings
+- RTX 4090 (`Qwen3.5-4B` BF16 + LoRA, `temp=0`, `seed=42`, `split_k=1`, concurrency 4, 16 reqs/cell): Cell 1 deterministic `40.83 req/min` (`100%` motion slot), Cell 2 batch-only `93.91 req/min` (`75%`, `-25 pp`), Cell 3 prefix-only `46.73 req/min` (`25%`, `-75 pp`, Pareto-dominated), Cell 4 both `127.42 req/min` (`37.5%`, `-62.5 pp`). Peak `C=8`: `178.2 req/min` (`4.36x` vs. `C=4` `40.83`; `4.88x` vs. `C=1` `36.51`).
+- Real `Qwen3.5-4B` `2x3` precision x batching dissection (`n=64` 8-frame clips): Vision `FP32 -> BF16` drives `87.9%` of logit drift (`3.1–4.7%` flips, `-1.67` to `-1.77 pp` F1), while LLM batching `b=1 -> 4` drives `98.9%` of LLM speedup with `0/64` flips under FP32 vision — making single-pass `fp32_b4` (`6.08 clip/s`, `+26.1%` vs. `fp32_b1`, `0/64` flips) the strict Pareto winner.
+- `Qwen3.5-4B` causal dissection (`N=24` dev videos): BF16 vision-encoder batching (`V2_vision_only`, `10.44%` rel-L2, `66.7%` Top-1) exceeds every LM factor (`4.84%–5.13%`) by >2x; full FP32 collapses all five drifts to `0.0005%–0.0034%` (`100%` Top-1).
