@@ -38,6 +38,9 @@ class ModelArchSpec:
     arch_family: str = 'gqa'
 
 
+ModelSpec = ModelArchSpec
+
+
 PRESETS: dict[str, ModelArchSpec] = {
     # Qwen3.5-4B: 32 layers (24 Gated-DeltaNet FP32 state + Conv1D + 8 full GQA) + 0.33B vision
     'qwen35-4b': ModelArchSpec(
@@ -49,7 +52,7 @@ PRESETS: dict[str, ModelArchSpec] = {
         num_linear_attn_layers=24,
         # FP32 recurrent state (4 * 16 * 128 * 128) + BF16 Conv1D state (2 * 4 * 3 * 16 * 128)
         linear_state_bytes_per_layer=4 * 16 * 128 * 128 + 2 * 4 * (3 * 16 * 128),
-        vision_encoder_params_b=0.33,
+        vision_encoder_params_b=0.333514240,
         hidden_size=2560,
         arch_family='vlm_hybrid',
     ),
@@ -88,6 +91,8 @@ def _hf_dtype_str(raw: Any) -> str:
     s = str(raw or 'bfloat16').lower()
     if 'float32' in s or s == 'fp32':
         return 'fp32'
+    if 'bfloat16' in s:
+        return 'bf16'
     if 'float16' in s or s == 'fp16':
         return 'fp16'
     if 'float8' in s or 'fp8' in s:
@@ -269,7 +274,8 @@ def spec_from_hf_config(
         or str(config.get('model_type') or text_cfg.get('model_type') or 'hf-model')
     )
     weight_dtype = _hf_dtype_str(
-        text_cfg.get('torch_dtype') or config.get('torch_dtype') or text_cfg.get('dtype')
+        text_cfg.get('torch_dtype') or config.get('torch_dtype')
+        or text_cfg.get('dtype') or config.get('dtype')
     )
 
     return ModelArchSpec(
@@ -280,7 +286,7 @@ def spec_from_hf_config(
         head_dim=head_dim,
         num_linear_attn_layers=num_linear,
         linear_state_bytes_per_layer=linear_bytes,
-        vision_encoder_params_b=round(vision_params_b, 3),
+        vision_encoder_params_b=vision_params_b,
         default_weight_dtype=weight_dtype,
         default_kv_dtype='bf16' if weight_dtype in ('int4', 'int8') else weight_dtype,
         hidden_size=hidden_size,
@@ -333,6 +339,7 @@ def plan_capacity(
     shared_prefix_ratio: float = 0.0,
     cuda_graph_reserve_gib: float = 1.6,
     block_size: int = 16,
+    weight_delta_bytes: float = 0.0,
 ) -> CapacityPlan:
     """Estimate exact paged KV-cache footprint and safe max_num_seqs for single-GPU serving."""
     if not math.isfinite(vram_gib) or vram_gib <= 0 or not 0.1 <= gpu_memory_utilization <= 0.99:
@@ -356,7 +363,10 @@ def plan_capacity(
         raise ValueError('unsupported_dtype')
 
     usable_gib = vram_gib * gpu_memory_utilization
-    weights_gib = (spec.params_billions * 1e9 * DTYPE_BYTES[w_dtype]) / (1024 ** 3)
+    weight_bytes = spec.params_billions * 1e9 * DTYPE_BYTES[w_dtype] + weight_delta_bytes
+    if not math.isfinite(weight_bytes) or weight_bytes < 0:
+        raise ValueError('invalid_weight_bytes')
+    weights_gib = weight_bytes / (1024 ** 3)
 
     # Scale LoRA adapter memory with layer count, hidden size, rank, and slot count
     total_layers = max(1, spec.num_full_attn_layers + spec.num_linear_attn_layers)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 (2026-12-30)
+
+- Added `inspect_vision_modules`, a reversible `fp32_vision_guard` for eager inference, and a CPU-only precision planner.
+- Updated Qwen3.5-4B vision weight accounting and the Hugging Face BF16 config parser.
+- Documented the 64-clip RTX 4090 guard measurement, including throughput and peak allocation costs.
+
 ## v0.8.0 (2026-12-29)
 - **Focused Serving Package & Clean Packaging**:
   - Removed misplaced fluoroscopy vision modules (`mm_drift_lab/vision/`) and off-topic vision PNG assets so the package stays 100% focused on multimodal LLM serving stability.

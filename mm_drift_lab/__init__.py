@@ -1,11 +1,22 @@
 """vLLM Multimodal Drift Lab: serving stability, causal dissection, KV planning, and SSE bench."""
 from __future__ import annotations
 
+from mm_drift_lab.serving.kv_planner import ModelSpec
+from mm_drift_lab.serving.selective_precision import (
+    VisionModuleMatch,
+    SelectivePrecisionReport,
+    PrecisionGuardHandle,
+    inspect_vision_modules,
+    enable_fp32_vision_guard,
+    fp32_vision_guard,
+    estimate_selective_precision_cost,
+)
 from mm_drift_lab.serving import (
     audit_vllm_lora,
     causal_dissector,
     drift_attribution,
     kv_planner,
+    selective_precision,
     sse_bench,
     stability_router,
     vllm_worker,
@@ -64,9 +75,18 @@ from mm_drift_lab.serving.vllm_worker import (
     select_model,
 )
 
-__version__ = '0.8.0'
+__version__ = '0.9.0'
 
 __all__ = [
+    'ModelSpec',
+    'selective_precision',
+    'VisionModuleMatch',
+    'SelectivePrecisionReport',
+    'PrecisionGuardHandle',
+    'inspect_vision_modules',
+    'enable_fp32_vision_guard',
+    'fp32_vision_guard',
+    'estimate_selective_precision_cost',
     '__version__',
     'audit_vllm_lora',
     'causal_dissector',

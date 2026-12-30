@@ -16,6 +16,7 @@ from mm_drift_lab.serving.causal_dissector import (
 )
 from mm_drift_lab.serving.drift_attribution import rtx4090_reference_matrix
 from mm_drift_lab.serving.kv_planner import PRESETS, plan_capacity, spec_from_hf_config
+from mm_drift_lab.serving.selective_precision import estimate_selective_precision_cost
 from mm_drift_lab.serving.sse_bench import run_offline_bench_demo, run_sse_benchmark
 from mm_drift_lab.serving.stability_router import (
     ServingPolicyProfile,
@@ -68,6 +69,12 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help='Path to SHRINK JSON (defaults to bundled RTX 4090 split_k=1 config)',
     )
+
+    precision = sub.add_parser('precision-plan', help='Estimate FP32 vision and KV headroom')
+    source = precision.add_mutually_exclusive_group()
+    source.add_argument('--model', choices=sorted(PRESETS), default='qwen35-4b')
+    source.add_argument('--hf-config', type=Path)
+    precision.add_argument('--vram-gb', '--vram-gib', type=float, default=24.0)
 
     kv_cmd = sub.add_parser(
         'kv-plan', help='Calculate paged KV-cache + hybrid linear-attention capacity plan',
@@ -147,6 +154,23 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         if not report['all_split_k_one']:
             raise SystemExit(1)
+        return
+    if args.cmd == 'precision-plan':
+        spec = (spec_from_hf_config(json.loads(args.hf_config.read_text(encoding='utf-8')))
+                if args.hf_config else PRESETS[args.model])
+        cost = estimate_selective_precision_cost(
+            spec, base_dtype=spec.default_weight_dtype, vram_gib=args.vram_gb,
+        )
+        if cost['drift_reference'] is not None:
+            cost['v8_reference'] = cost['drift_reference']
+            cost['drift_reference'] = {
+                'source': 'V9 RTX 4090 development run against FP32 batch one',
+                'clips': 64, 'batch_limit': 4, 'bf16_flips': 4, 'fp32_flips': 0,
+                'observed_flip_reduction_pp': 6.25,
+                'bf16_clips_per_second': 13.6149, 'guarded_clips_per_second': 10.0198,
+            }
+        cost['count_source'] = 'HF config estimate' if args.hf_config else 'model preset'
+        print(json.dumps(cost, indent=2, allow_nan=False))
         return
     if args.cmd == 'kv-plan':
         if args.hf_config is not None:

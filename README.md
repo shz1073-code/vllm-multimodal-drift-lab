@@ -8,9 +8,76 @@
 
 `vllm-multimodal-drift-lab` is a pure-CPU-testable serving stability toolkit for vLLM and multimodal VLMs: single-factor causal drift dissection, confidence-bounded stability routing, Hugging Face `config.json` KV-cache & hybrid linear-state planning, and zero-dependency async OpenAI SSE benchmarking.
 
+## FP32 vision guard · v0.9.0
+
+![Prediction drift, throughput and peak allocation for three serving cells](assets/v9_fp32_vision_guard.png)
+
+A frozen Qwen3.5-4B with LoRA ran on an RTX 4090 using the same 64 development clips
+in each cell. Prediction flips and logit differences use the unhooked FP32 vision
+batch-one run as reference. The batch-four limit yielded **1.45 clips per batch**
+on average because clips with incompatible shapes were kept separate without padding.
+
+| Vision / LLM batch limit | Flips | Mean absolute logit error | Mean KL | Macro-F1 | Clips/s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| FP32 / 1 | 0/64 | 0 | 0 | 0.23147 | 9.67 | 9,459.9 |
+| BF16 / 4 | 4/64 | 0.156827 | 0.004994 | 0.23084 | **13.61** | 9,179.5 |
+| Guarded / 4 | **0/64** | 0.048601 | 0.000344 | 0.23147 | **10.02** | 9,817.3 |
+
+The guard cut mean logit error by **69.0%** and mean KL by a factor of **14.5**.
+It processed 3.6% more clips/s than the reference and **26.4% fewer than BF16 / 4**.
+Peak allocation rose **637.8 MiB** over BF16 / 4. Predicted and measured weight
+allocation both rose 636.128 MiB. The guard restored BF16 and left zero hooks.
+
+| Timed pass (seconds) | FP32 / 1 | BF16 / 4 | Guarded / 4 |
+|---|---:|---:|---:|
+| Vision | 2.8017 | 1.1131 | 2.8076 |
+| LLM | 3.8151 | 3.5876 | 3.5798 |
+
+Throughput includes warmed vision and LLM passes and excludes preprocessing,
+position setup and guard installation. The 0.2% difference between the two FP32
+vision times is a single observation. It does not isolate hook overhead. Zero
+observed flips still allowed nonzero logit drift. The earlier V8 timing experiment
+below used a separate run and a different embedding transfer path.
+
 <p align="center">
   <img src="assets/v8_serving_causal_dissection.png" alt="Real Qwen3.5-4B Causal Precision x Batching Drift Dissection on RTX 4090" width="100%">
 </p>
+
+## Selective FP32 vision inference
+
+Install the guard on an idle, frozen, eager PyTorch model. Inspect the chosen module
+paths before placing the worker in service.
+
+~~~python
+from mm_drift_lab import fp32_vision_guard, inspect_vision_modules
+
+print([match.to_dict() for match in inspect_vision_modules(model)])
+with fp32_vision_guard(model, strict=True) as handle:
+    prediction = model(**inputs)
+    print(handle.report.to_dict())
+~~~
+
+For a long-lived worker, keep the handle returned by `enable_fp32_vision_guard(model)`
+and call `handle.restore()` after draining requests. Do this before training, exporting,
+or changing device placement. Installing a second guard raises an error.
+
+- Input hooks promote floating tensors, preserve integer grids and masks, and disable
+  CPU or CUDA autocast inside the selected forward. Output hooks restore the language
+  embedding dtype, falling back to a floating parameter outside the selected roots.
+  Set `output_dtype` explicitly for mixed-dtype decoders.
+- Use `extra_patterns` and `exclude_patterns` with shell globs on leaf names or dotted
+  paths. Nested matches collapse into one encoder. Exclusions must be disjoint from
+  promoted roots. Set `keep_projector_fp32=False` to leave standalone projectors alone.
+- The boundary applies when the model invokes the module through PyTorch hooks.
+  Direct calls to `forward`, compiled graphs, quantized or offloaded vision weights,
+  and fused serving engines require separate integration checks. Weights already
+  rounded to BF16 retain that rounding when promoted.
+- `mm-drift-lab precision-plan --model qwen35-4b --vram-gb 24` and
+  `mm-drift-lab precision-plan --hf-config config.json` run without PyTorch.
+  The Qwen3.5-4B preset counts 333,514,240 vision parameters, adding 636.128 MiB
+  for FP32 over BF16. Generic config counts are estimates. The planner holds
+  activation reserves fixed. Measure actual peaks, throughput and task flips on
+  the serving device. The historical 64-clip reference below is workload-specific.
 
 ## Real `Qwen3.5-4B` Precision x Batching Causal Dissection (`v0.8.0`, RTX 4090, `n=64` 8-Frame Clips)
 
@@ -19,14 +86,14 @@ A controlled $2 \times 3$ factorial dissection (`vision_dtype ∈ {fp32, bf16}` 
 | Serving Cell | Vision Dtype | Batch | `max\|Δz\|` | `mean\|Δz\|` | Top-1 Flips | Macro-F1 | End-to-End Speed |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `fp32_b1` (Reference) | FP32 | 1 | `0.0000` | `0.0000` | `0/64 (0.0%)` | `0.2315` | `4.82 clip/s` |
-| **`fp32_b4` (Pareto Winner)** | **FP32** | **4** | **`0.4336`** | **`0.0486`** | **`0/64 (0.0%)`** | **`0.2315`** | **`6.08 clip/s (+26.1%)`** |
+| **`fp32_b4`** | **FP32** | **4** | **`0.4336`** | **`0.0486`** | **`0/64 (0.0%)`** | **`0.2315`** | **`6.08 clip/s (+26.1%)`** |
 | `bf16_b1` | BF16 | 1 | `0.9736` | `0.1655` | `3/64 (4.7%)` | `0.2138` (`-1.77 pp`) | `5.33 clip/s` |
 | `bf16_b4` | BF16 | 4 | `0.9762` | `0.1542` | `2/64 (3.1%)` | `0.2147` (`-1.67 pp`) | `6.88 clip/s` |
 
 - **2x2 Main-Effect Attribution**: switching the visual encoder `FP32 -> BF16` causes **87.9% of logit drift** (`+0.1356` vs. `+0.0187` for batching, **7.3x larger**), while LLM batching `b=1 -> 4` drives **98.9% of LLM throughput gain** (`+2.59 clip/s`, **92x larger** than vision precision) with **`0/64` flips** under FP32 vision.
 - **Selective-Precision Pareto Rule**: single-pass `fp32_b4` strictly Pareto-dominates both `bf16_b1` (`+14.2%` faster, `0%` vs. `4.7%` flips, `+1.77 pp` F1) and two-tier margin-gated re-execution (`bf16_b4 -> fp32_b1`, `5.84 clip/s` at `1.6%` flips or `4.02 clip/s` at `0%` flips).
 
-## Core Modules (`v0.8.0`)
+## Additional modules
 
 1. **Single-Factor Causal Drift Dissector (`mm_drift_lab/serving/causal_dissector.py`)**: backend-agnostic `ProbeBackend` protocol with explicit observability levels (`blackbox`, `logits`, `activations`), exact softmax `logit_kl`, `logit_linf`, `rel_l2`, per-layer local operator injection, saved JSON receipts, and `analyze_receipts()` root-cause synthesis.
 2. **Confidence-Bounded Stability Router (`mm_drift_lab/serving/stability_router.py`)**: selects `argmax LCB(Goodput)` subject to verified `UCB(Drift) <= max_drift`, P95 TTFT/TPOT SLA bounds, VRAM caps, and deployment scope (`request` vs. `worker`), or returns explicit `ABSTAIN` with per-policy violations plus the non-dominated Pareto frontier.

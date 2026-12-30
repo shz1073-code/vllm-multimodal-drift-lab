@@ -91,7 +91,7 @@ def test_split_k_tuned_json_and_2x2_drift_math() -> None:
 
 
 def test_public_package_exports_and_cli_module_entrypoint() -> None:
-    assert mm_drift_lab.__version__ == '0.8.0'
+    assert mm_drift_lab.__version__ == '0.9.0'
     for sym in (
         'kv_planner',
         'sse_bench',
