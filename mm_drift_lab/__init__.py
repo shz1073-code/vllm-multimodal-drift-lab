@@ -1,7 +1,13 @@
 """vLLM Multimodal Drift Lab: serving stability, causal dissection, KV planning, and SSE bench."""
 from __future__ import annotations
 
-from mm_drift_lab.serving.kv_planner import ModelSpec
+from mm_drift_lab.serving.kv_planner import MATRIX_MODELS, ModelSpec, compare_model_matrix
+from mm_drift_lab.serving.adaptive_precision import (
+    AdaptivePrecisionPolicy,
+    MarginAdaptivePrecisionRouter,
+    PrecisionRoutingEvaluation,
+    calibrate_margin_threshold,
+)
 from mm_drift_lab.serving.selective_precision import (
     VisionModuleMatch,
     SelectivePrecisionReport,
@@ -75,9 +81,15 @@ from mm_drift_lab.serving.vllm_worker import (
     select_model,
 )
 
-__version__ = '0.9.0'
+__version__ = '1.0.0'
 
 __all__ = [
+    'AdaptivePrecisionPolicy',
+    'MarginAdaptivePrecisionRouter',
+    'PrecisionRoutingEvaluation',
+    'calibrate_margin_threshold',
+    'MATRIX_MODELS',
+    'compare_model_matrix',
     'ModelSpec',
     'selective_precision',
     'VisionModuleMatch',

@@ -1,7 +1,13 @@
 """Serving infrastructure: KV planner, SSE benchmarker, drift attribution, dissector, router."""
 from __future__ import annotations
 
-from mm_drift_lab.serving.kv_planner import ModelSpec
+from mm_drift_lab.serving.kv_planner import MATRIX_MODELS, ModelSpec, compare_model_matrix
+from mm_drift_lab.serving.adaptive_precision import (
+    AdaptivePrecisionPolicy,
+    MarginAdaptivePrecisionRouter,
+    PrecisionRoutingEvaluation,
+    calibrate_margin_threshold,
+)
 from mm_drift_lab.serving.selective_precision import (
     VisionModuleMatch,
     SelectivePrecisionReport,
@@ -23,6 +29,12 @@ from mm_drift_lab.serving import (
 )
 
 __all__ = [
+    'AdaptivePrecisionPolicy',
+    'MarginAdaptivePrecisionRouter',
+    'PrecisionRoutingEvaluation',
+    'calibrate_margin_threshold',
+    'MATRIX_MODELS',
+    'compare_model_matrix',
     'ModelSpec',
     'selective_precision',
     'VisionModuleMatch',

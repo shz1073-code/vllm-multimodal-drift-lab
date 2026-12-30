@@ -1,9 +1,9 @@
 """Analytical KV-cache, hybrid-attention, MLA, MoE, and concurrency planner for LLM/VLM serving."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
-from typing import Any
+from typing import Any, Iterable
 
 
 DTYPE_BYTES: dict[str, float] = {
@@ -36,6 +36,8 @@ class ModelArchSpec:
     num_local_experts: int = 0
     num_experts_per_tok: int = 0
     arch_family: str = 'gqa'
+    num_sliding_layers: int = 0
+    sliding_window: int = 0
 
 
 ModelSpec = ModelArchSpec
@@ -66,6 +68,32 @@ PRESETS: dict[str, ModelArchSpec] = {
         hidden_size=3584,
         arch_family='vlm_gqa',
     ),
+    'qwen35-27b': ModelArchSpec(
+        'Qwen3.5-27B', 27., 16, 4, 256, 48,
+        4 * 48 * 128**2 + 8 * 80 * 128, .44, hidden_size=5120, arch_family='vlm_hybrid',
+    ),
+    'llava-onevision-7b': ModelArchSpec(
+        'LLaVA-OneVision-7B', 8.03, 28, 4, 128, vision_encoder_params_b=.415,
+        hidden_size=3584, arch_family='vlm_gqa',
+    ),
+    'deepseek-v3-mla': ModelArchSpec(
+        'DeepSeek-V3', 671., 61, 128, 192, hidden_size=7168,
+        kv_lora_rank=512, qk_rope_head_dim=64, num_local_experts=256,
+        num_experts_per_tok=8, arch_family='mla_moe',
+    ),
+    'gemma3-12b': ModelArchSpec(
+        'Gemma-3-12B', 12.2, 8, 8, 256, vision_encoder_params_b=.42,
+        hidden_size=3840, arch_family='vlm_gqa_sliding',
+        num_sliding_layers=40, sliding_window=1024,
+    ),
+    'llama33-70b': ModelArchSpec(
+        'Llama-3.3-70B', 70.6, 80, 8, 128, hidden_size=8192,
+    ),
+    'nemotron-h-8b': ModelArchSpec(
+        'Nemotron-H-8B', 8.4, 4, 8, 128, 24,
+        4 * 8192 * 128 + 8 * (8192 + 2 * 8 * 128),
+        hidden_size=4096, arch_family='hybrid_linear',
+    ),
     'llama31-8b': ModelArchSpec(
         name='Llama-3.1-8B (32 Full GQA)',
         params_billions=8.03,
@@ -85,6 +113,16 @@ PRESETS: dict[str, ModelArchSpec] = {
         arch_family='gqa',
     ),
 }
+
+
+MATRIX_MODELS = (
+    'qwen35-4b', 'qwen25-vl-7b', 'llava-onevision-7b', 'deepseek-v3-mla',
+    'gemma3-12b', 'llama33-70b', 'nemotron-h-8b',
+)
+# Keep v0.9 capacity reproducible. The published HF config has 32 value heads.
+PRESETS['qwen35-4b-hf'] = replace(
+    PRESETS['qwen35-4b'], linear_state_bytes_per_layer=4 * 32 * 128**2 + 8 * 64 * 128,
+)
 
 
 def _hf_dtype_str(raw: Any) -> str:
@@ -110,6 +148,8 @@ def _estimate_vision_params_b(vision_cfg: dict[str, Any]) -> float:
     if depth <= 0 or hidden <= 0:
         return 0.0
     inter = int(vision_cfg.get('intermediate_size') or (hidden * 4))
+    if 'siglip' in str(vision_cfg.get('model_type', '')):
+        return depth * (4 * hidden**2 + 2 * hidden * inter) / 1e9
     per_layer = (4 * hidden * hidden) + (3 * hidden * inter)
     return (depth * per_layer) / 1e9
 
@@ -126,6 +166,8 @@ def _parse_layer_split(text_cfg: dict[str, Any], num_layers: int) -> tuple[int, 
 
     pattern = text_cfg.get('hybrid_override_pattern')
     if isinstance(pattern, str) and pattern:
+        if len(pattern) != num_layers or not set(pattern) <= set('*MLR-E'):
+            raise ValueError('invalid hybrid layer pattern')
         n_full = pattern.count('*')
         n_lin = sum(1 for ch in pattern if ch in ('M', 'L', 'R'))
         n_other = sum(1 for ch in pattern if ch in ('-', 'E'))
@@ -163,10 +205,13 @@ def _compute_linear_state_bytes(text_cfg: dict[str, Any], hidden_size: int) -> i
     # Mamba / Jamba style SSM state (FP32 recurrent state + BF16 Conv1D state)
     d_state = int(text_cfg.get('mamba_d_state') or text_cfg.get('ssm_state_size') or 0)
     if d_state > 0:
-        expand = int(text_cfg.get('mamba_expand') or 2)
-        d_inner = int(text_cfg.get('mamba_d_inner') or (hidden_size * expand))
-        d_conv = int(text_cfg.get('mamba_d_conv') or 4)
-        return int(4 * d_inner * d_state + 2 * d_conv * d_inner)
+        expand = int(text_cfg.get('mamba_expand') or text_cfg.get('expand') or 2)
+        heads = int(text_cfg.get('mamba_num_heads', 0))
+        groups = int(text_cfg.get('mamba_n_groups') or text_cfg.get('n_groups') or 0)
+        width = heads * int(text_cfg.get('mamba_head_dim') or 64)
+        d_inner = int(text_cfg.get('mamba_d_inner') or width or (hidden_size * expand))
+        d_conv = int(text_cfg.get('mamba_d_conv') or text_cfg.get('conv_kernel') or 4)
+        return int(4 * d_inner * d_state + 2 * d_conv * (d_inner + 2 * groups * d_state))
 
     # Conservative fallback for unspecified hybrid linear layers
     return int(4 * hidden_size * 128 + 2 * 4 * hidden_size)
@@ -193,16 +238,48 @@ def spec_from_hf_config(
     if num_layers <= 0 or hidden_size <= 0 or num_heads <= 0:
         raise ValueError('invalid_hf_config_missing_core_dims')
 
+    for field in ('num_key_value_heads', 'head_dim', 'attention_head_dim', 'vocab_size',
+                  'linear_num_value_heads', 'linear_num_key_heads', 'linear_conv_kernel_dim',
+                  'linear_key_head_dim', 'linear_value_head_dim', 'mamba_num_heads',
+                  'mamba_head_dim', 'ssm_state_size', 'mamba_d_state'):
+        if text_cfg.get(field) is not None and int(text_cfg[field]) <= 0:
+            raise ValueError(f'invalid positive dimension: {field}')
     num_kv_heads = int(text_cfg.get('num_key_value_heads') or num_heads)
-    head_dim = int(text_cfg.get('head_dim') or max(1, hidden_size // num_heads))
+    head_dim = int(text_cfg.get('head_dim') or text_cfg.get('attention_head_dim')
+                   or max(1, hidden_size // num_heads))
     vocab_size = int(text_cfg.get('vocab_size') or 32000)
 
     num_full, num_linear = _parse_layer_split(text_cfg, num_layers)
+    family = config.get('model_type', '')
+    if family == 'gemma3' and vision_cfg is not None:
+        vision_cfg = {'model_type': 'siglip_vision_model', 'hidden_size': 1152,
+                      'num_hidden_layers': 27, 'intermediate_size': 4304, **vision_cfg}
+    types = text_cfg.get('layer_types')
+    window = int(text_cfg.get('sliding_window', 1024 if family == 'gemma3' else 0) or 0)
+    if window < 0:
+        raise ValueError('negative sliding window')
+    sliding = 0
+    if text_cfg.get('use_sliding_window') is not False:
+        if window and types and len(types) == num_layers:
+            sliding = types.count('sliding_attention')
+        elif window:
+            period = int(text_cfg.get('sliding_window_pattern') or (6 if family == 'gemma3' else 0))
+            if period > 0:
+                sliding = num_layers - num_layers // period
+            elif text_cfg.get('use_sliding_window'):
+                sliding = min(num_full, int(text_cfg.get('max_window_layers', num_full)))
+    if not 0 <= sliding <= num_full:
+        raise ValueError('invalid sliding layer count')
+    num_full -= sliding
     linear_bytes = _compute_linear_state_bytes(text_cfg, hidden_size) if num_linear > 0 else 0
 
     kv_lora_rank = int(text_cfg.get('kv_lora_rank') or 0)
     qk_rope_head_dim = int(text_cfg.get('qk_rope_head_dim') or (64 if kv_lora_rank > 0 else 0))
 
+    if min(kv_lora_rank, qk_rope_head_dim) < 0:
+        raise ValueError('negative MLA dimension')
+    if kv_lora_rank:
+        head_dim = int(text_cfg.get('qk_nope_head_dim') or 128) + qk_rope_head_dim
     num_experts = int(
         text_cfg.get('num_local_experts')
         or text_cfg.get('n_routed_experts')
@@ -217,10 +294,29 @@ def spec_from_hf_config(
 
     vision_params_b = _estimate_vision_params_b(vision_cfg) if vision_cfg is not None else 0.0
 
+    if vision_cfg and family in ('llava_onevision', 'gemma3'):
+        vision_width = int(vision_cfg.get('hidden_size', 1152))
+        vision_params_b += vision_width * hidden_size / 1e9
+        if family == 'llava_onevision':
+            vision_params_b += hidden_size**2 / 1e9
+    if vision_cfg and family == 'qwen2_5_vl':
+        width = int(vision_cfg.get('hidden_size', 0)) * vision_cfg.get('spatial_merge_size', 2)**2
+        vision_params_b += width * (width + hidden_size) / 1e9
+    if vision_cfg and family == 'qwen3_5':
+        h = int(vision_cfg.get('hidden_size', 0))
+        if h == 1024 and vision_cfg.get('depth') == 24 and hidden_size == 2560:
+            vision_params_b = .333514240
+        elif h == 1152 and vision_cfg.get('depth') == 27 and hidden_size == 5120:
+            vision_params_b = .44
+    if params_billions is not None and (
+        not math.isfinite(params_billions) or params_billions <= 0
+    ):
+        raise ValueError('invalid parameter count')
     if params_billions is not None:
         est_params_b = float(params_billions)
     else:
-        tie_emb = bool(text_cfg.get('tie_word_embeddings', False))
+        tie_emb = bool(text_cfg.get('tie_word_embeddings',
+                                    config.get('tie_word_embeddings', family == 'gemma3')))
         emb_params = vocab_size * hidden_size * (1 if tie_emb else 2)
         if kv_lora_rank > 0:
             q_lora = int(text_cfg.get('q_lora_rank') or hidden_size)
@@ -238,8 +334,8 @@ def spec_from_hf_config(
             attn_per_layer = hidden_size * (q_dim + 2 * kv_dim + q_dim)
 
         inter = int(text_cfg.get('intermediate_size') or (hidden_size * 4))
+        moe_inter = int(text_cfg.get('moe_intermediate_size') or inter)
         if num_experts > 1:
-            moe_inter = int(text_cfg.get('moe_intermediate_size') or inter)
             n_shared = int(text_cfg.get('n_shared_experts') or 0)
             dense_prefix = int(text_cfg.get('first_k_dense_replace') or 0)
             moe_layers = max(0, num_layers - dense_prefix)
@@ -251,7 +347,28 @@ def spec_from_hf_config(
             ffn_total = num_layers * (3 * hidden_size * inter)
 
         lin_per_layer = 4 * hidden_size * hidden_size
-        total_text = emb_params + num_full * attn_per_layer + num_linear * lin_per_layer + ffn_total
+        if family == 'qwen3_5' and text_cfg.get('linear_num_key_heads'):
+            # Gated-DeltaNet Q/K/V, output gate, decay/update gates and output projection.
+            k_width = text_cfg['linear_num_key_heads'] * text_cfg.get('linear_key_head_dim', 128)
+            v_heads = text_cfg.get('linear_num_value_heads', text_cfg['linear_num_key_heads'])
+            v_width = v_heads * text_cfg.get('linear_value_head_dim', 128)
+            lin_per_layer = hidden_size * (2 * k_width + 3 * v_width + 2 * v_heads)
+            lin_per_layer += text_cfg.get('linear_conv_kernel_dim', 4) * (2 * k_width + v_width)
+            if text_cfg.get('attn_output_gate', True):
+                attn_per_layer += hidden_size * num_heads * head_dim
+        pattern = text_cfg.get('hybrid_override_pattern')
+        if pattern and family == 'nemotron_h':
+            inner = int(text_cfg.get('mamba_num_heads', 128)) * text_cfg.get('mamba_head_dim', 64)
+            groups = text_cfg.get('n_groups', text_cfg.get('mamba_n_groups', 8))
+            width = 2 * groups * text_cfg.get('ssm_state_size', 128)
+            lin_per_layer = hidden_size * (3 * inner + width)
+            ffn_total = pattern.count('-') * 2 * hidden_size * inter
+            if 'E' in pattern and num_experts < 1:
+                raise ValueError('missing expert count for hybrid MoE')
+            if 'E' in pattern:
+                ffn_total += pattern.count('E') * 3 * hidden_size * moe_inter * num_experts
+        total_text = (emb_params + (num_full + sliding) * attn_per_layer
+                      + num_linear * lin_per_layer + ffn_total)
         est_params_b = (total_text / 1e9) + vision_params_b
 
     tags: list[str] = []
@@ -263,6 +380,8 @@ def spec_from_hf_config(
         tags.append('hybrid_linear')
     else:
         tags.append('gqa')
+    if sliding:
+        tags.append('sliding')
     if num_experts > 1:
         tags.append('moe')
     arch_family = '_'.join(tags)
@@ -295,6 +414,8 @@ def spec_from_hf_config(
         num_local_experts=num_experts,
         num_experts_per_tok=experts_per_tok,
         arch_family=arch_family,
+        num_sliding_layers=sliding,
+        sliding_window=window if sliding else 0,
     )
 
 
@@ -342,6 +463,10 @@ def plan_capacity(
     weight_delta_bytes: float = 0.0,
 ) -> CapacityPlan:
     """Estimate exact paged KV-cache footprint and safe max_num_seqs for single-GPU serving."""
+    if min(spec.num_full_attn_layers, spec.num_sliding_layers, spec.num_linear_attn_layers,
+           spec.linear_state_bytes_per_layer, spec.sliding_window, spec.kv_lora_rank,
+           spec.qk_rope_head_dim, spec.num_kv_heads, spec.head_dim) < 0:
+        raise ValueError('negative architecture dimension')
     if not math.isfinite(vram_gib) or vram_gib <= 0 or not 0.1 <= gpu_memory_utilization <= 0.99:
         raise ValueError('invalid_vram_or_utilization')
     if prompt_tokens < 0 or vision_tokens < 0 or output_tokens <= 0:
@@ -369,7 +494,8 @@ def plan_capacity(
     weights_gib = weight_bytes / (1024 ** 3)
 
     # Scale LoRA adapter memory with layer count, hidden size, rank, and slot count
-    total_layers = max(1, spec.num_full_attn_layers + spec.num_linear_attn_layers)
+    attention = spec.num_full_attn_layers + spec.num_sliding_layers
+    total_layers = max(1, attention + spec.num_linear_attn_layers)
     hidden = spec.hidden_size if spec.hidden_size > 0 else max(
         1024, spec.num_kv_heads * spec.head_dim * 2,
     )
@@ -387,13 +513,13 @@ def plan_capacity(
     # Exact KV bytes/token: DeepSeek MLA latent cache vs standard GQA K+V tensors
     if spec.kv_lora_rank > 0:
         kv_bytes_per_token = int(
-            spec.num_full_attn_layers
+            attention
             * (spec.kv_lora_rank + spec.qk_rope_head_dim)
             * DTYPE_BYTES[k_dtype]
         )
     else:
         kv_bytes_per_token = int(
-            2 * spec.num_full_attn_layers * spec.num_kv_heads * spec.head_dim * DTYPE_BYTES[k_dtype]
+            2 * attention * spec.num_kv_heads * spec.head_dim * DTYPE_BYTES[k_dtype]
         )
     linear_state_bytes = spec.num_linear_attn_layers * spec.linear_state_bytes_per_layer
     linear_state_mib = linear_state_bytes / (1024 ** 2)
@@ -411,6 +537,13 @@ def plan_capacity(
 
     shared_paged_mib = (shared_paged_tokens * kv_bytes_per_token) / (1024 ** 2)
     kv_mib_per_seq = (paged_tokens * kv_bytes_per_token) / (1024 ** 2)
+    # Full-sequence upper bound for shared prefix layouts. For private sequences
+    # use the block-rounded local cache under an evicting sliding-window engine.
+    if spec.num_sliding_layers and spec.sliding_window and not shared_prompt:
+        window_pages = math.ceil(spec.sliding_window / block_size)
+        saved = max(0, paged_tokens - block_size * window_pages)
+        local_bytes = kv_bytes_per_token * spec.num_sliding_layers / attention
+        kv_mib_per_seq -= saved * local_bytes / 2**20
     mem_mib_per_seq = kv_mib_per_seq + linear_state_mib
     kv_pool_mib = kv_pool_gib * 1024.0
     remaining_kv_pool_mib = kv_pool_mib - shared_paged_mib
@@ -429,6 +562,10 @@ def plan_capacity(
         prefix_savings_mib = 0.0
 
     warnings: list[str] = []
+    if spec.num_sliding_layers:
+        capped = spec.sliding_window and not shared_prompt
+        warnings.append('assumes_sliding_window_eviction' if capped
+                        else 'sliding_full_context_upper_bound')
     if kv_pool_gib <= 0.5:
         warnings.append('insufficient_kv_headroom_consider_quantization_or_shorter_context')
     if shared_paged_mib > kv_pool_mib and shared_paged_mib > 0.0:
@@ -464,3 +601,52 @@ def plan_capacity(
         lora_overhead_gib=round(lora_gib, 4),
         arch_family=spec.arch_family,
     )
+
+
+def compare_model_matrix(
+    presets_or_specs: Iterable[str | ModelArchSpec] = MATRIX_MODELS, *,
+    vram_gib: float, seq_tokens: int, kv_dtype: str = 'bf16', weight_dtype: str = 'bf16',
+    fp32_vision: bool = False,
+) -> list[dict[str, Any]]:
+    """Plan total sequence tokens on one device. All experts remain resident.
+
+    KV bytes/token denotes the pre-window slope. Vision parameter counts and model
+    totals are estimates. The matrix uses HF dimensions for the Qwen 4B string key.
+    """
+    if type(seq_tokens) is not int or seq_tokens < 1 or weight_dtype not in DTYPE_BYTES:
+        raise ValueError('invalid matrix budget or dtype')
+    rows = []
+    for item in presets_or_specs:
+        if isinstance(item, str):
+            key = 'qwen35-4b-hf' if item == 'qwen35-4b' else item
+            if key not in PRESETS:
+                raise ValueError(f'unknown model {item}')
+            spec = PRESETS[key]
+        else:
+            spec = item
+            key = spec.name
+        delta = round(spec.vision_encoder_params_b * 1e9) * (4 - DTYPE_BYTES[weight_dtype])
+        vision = int(spec.vision_encoder_params_b > 0 and seq_tokens > 1)
+        plan = plan_capacity(
+            spec, vram_gib=vram_gib, prompt_tokens=seq_tokens - vision - 1,
+            vision_tokens=vision, output_tokens=1, kv_dtype=kv_dtype, weight_dtype=weight_dtype,
+            weight_delta_bytes=delta if fp32_vision else 0,
+        )
+        state = plan.linear_state_mib_per_seq
+        if plan.kv_pool_gib <= 0:
+            limit = 'resident_moe_weights' if spec.num_local_experts else 'weights_and_reserve'
+        elif state * 2 >= plan.memory_mib_per_seq:
+            limit = 'recurrent_state'
+        else:
+            limit = 'mla_latent_kv' if spec.kv_lora_rank else 'attention_kv'
+        rows.append({
+            **plan.to_dict(), 'model': item if isinstance(item, str) else spec.name,
+            'source': key, 'fp32_vision': fp32_vision, 'fp32_vision_delta_mib': delta / 2**20,
+            'bottleneck': limit, 'num_sliding_layers': spec.num_sliding_layers,
+            'sliding_window': spec.sliding_window, 'resident_experts': spec.num_local_experts,
+            'experts_per_token': spec.num_experts_per_tok,
+            'full_context_kv_mib': (
+                plan.effective_kv_tokens_per_seq * plan.kv_bytes_per_token / 2**20
+            ),
+        })
+    return rows

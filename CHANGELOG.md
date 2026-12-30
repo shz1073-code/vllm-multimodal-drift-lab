@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0 (2026-12-30)
+
+- Released the stable 1.0 API for serving diagnostics, reversible precision guards and model capacity planning.
+- Added a seven-family HF matrix with sliding KV, recurrent state and resident expert accounting.
+- Added empirical and confidence-bounded margin routing, a packaged V9 replay and held-out RTX 4090 results.
+- Preserved legacy planner capacity. Use `qwen35-4b-hf` for the 32-value-head configuration.
+
 ## 0.9.0 (2026-12-30)
 
 - Added `inspect_vision_modules`, a reversible `fp32_vision_guard` for eager inference, and a CPU-only precision planner.

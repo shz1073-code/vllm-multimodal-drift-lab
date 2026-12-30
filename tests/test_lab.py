@@ -68,8 +68,8 @@ def test_prepare_messages_digest_and_allowlist(tmp_path: Path) -> None:
 
 
 def test_split_k_tuned_json_and_2x2_drift_math() -> None:
-    cfg = Path(__file__).resolve().parents[1] / (
-        'mm_drift_lab/configs/vllm_lora_splitk1_4090/NVIDIA_GeForce_RTX_4090_SHRINK.json'
+    cfg = Path(mm_drift_lab.__file__).resolve().parent / (
+        'configs/vllm_lora_splitk1_4090/NVIDIA_GeForce_RTX_4090_SHRINK.json'
     )
     audit = validate_tuned_shrink_json(cfg)
     assert audit['all_split_k_one'] and audit['entries_checked'] >= 16
@@ -91,7 +91,7 @@ def test_split_k_tuned_json_and_2x2_drift_math() -> None:
 
 
 def test_public_package_exports_and_cli_module_entrypoint() -> None:
-    assert mm_drift_lab.__version__ == '0.9.0'
+    assert mm_drift_lab.__version__ == '1.0.0'
     for sym in (
         'kv_planner',
         'sse_bench',

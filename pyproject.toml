@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-multimodal-drift-lab"
-version = "0.9.0"
+version = "1.0.0"
 description = "Multimodal LLM serving stability toolkit: single-factor causal drift dissection, confidence-bounded stability routing, HF-config hybrid/MLA/MoE KV planner, and async SSE benchmarker"
 readme = "README.md"
 license = {text = "Apache-2.0"}

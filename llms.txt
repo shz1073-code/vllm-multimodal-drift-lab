@@ -1,6 +1,10 @@
-# vllm-multimodal-drift-lab (v0.9.0)
+# vllm-multimodal-drift-lab (v1.0.0)
 
 > Can I accelerate multimodal LLM inference without silently changing behavior? Pure-CPU-testable serving stability toolkit: single-factor causal drift dissection, confidence-bounded stability routing, HF-config hybrid/MLA/MoE KV planner, async OpenAI SSE benchmarker, and RTX 4090 `split_k=1` Triton LoRA worker audits (Apache-2.0).
+
+## New in 1.0.0
+
+Run `mm-drift-lab matrix-plan --vram-gb 80 --seq-tokens 4096` for seven device estimates and `mm-drift-lab adaptive-precision-demo` for archived V9 margins. Fit `calibrate_margin_threshold` before held-out evaluation. Measured V10 routing reached 12.72 clips/s with 1/64 flips unpadded and 19.78 with 2/64 uniform. Static FP32 vision still left one uniform flip. Confidence claims require iid calibration and future traffic.
 
 ## New in 0.9.0
 

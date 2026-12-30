@@ -8,6 +8,51 @@
 
 `vllm-multimodal-drift-lab` is a pure-CPU-testable serving stability toolkit for vLLM and multimodal VLMs: single-factor causal drift dissection, confidence-bounded stability routing, Hugging Face `config.json` KV-cache & hybrid linear-state planning, and zero-dependency async OpenAI SSE benchmarking.
 
+## Adaptive precision and capacity planning · v1.0.0
+
+![Held-out RTX 4090 speed and flips with seven model capacity estimates](assets/v10_adaptive_precision.png)
+
+We calibrated on 64 Qwen3.5-4B LoRA development clips and held out 64 more
+from disjoint rigs and videos. Each layout uses its own FP32 vision batch-one
+reference. The uniform layout resizes each temporal slice to 12 × 12 patches.
+Compare methods **within each layout** because resizing changes the input.
+
+| RTX 4090 held-out method | Unpadded flips | Clips/s | Uniform flips | Clips/s |
+|---|---:|---:|---:|---:|
+| FP32 vision, batch 1 | 0/64 | 9.63 | 0/64 | 13.21 |
+| Static FP32 vision, batch ≤ 4 | **0/64** | 10.11 | **1/64** | 15.02 |
+| Margin routing with live rechecks | 1/64 | **12.72** | 2/64 | **19.78** |
+| BF16 vision, batch ≤ 4 | 4/64 | 13.87 | 3/64 | 20.32 |
+
+The empirical rule fit zero calibration flips. It rechecked 4/64 unpadded
+and 1/64 uniform clips. Routing was **25.8% faster** than static on unpadded
+clips and retained **97.3%** of BF16 throughput at uniform batch four.
+The static guard still flipped once at uniform batch four. FP32 vision
+alone cannot guarantee identical batched predictions.
+
+Rates include warmed vision and language passes plus routing where applicable.
+They exclude preprocessing, positions and setup. Routed rates including setup
+and warmups were 11.79 and 18.10 clips/s respectively. The separate offline
+`ucb_10pct_policy` used α = 0.05 split across arms. Its nominal upper bound
+was 8.401% in each layout, with 1/64 and 2/64 residual flips. That bound
+requires iid traffic. The rig-disjoint sample does not establish that assumption.
+
+### Single-device estimates at 80 GiB and 4,096 tokens
+
+| BF16 model | Weights GiB | KV + state MiB/seq | Max sequences |
+|---|---:|---:|---:|
+| Qwen3.5-4B | 8.456 | 177.5 | 354 |
+| Qwen2.5-VL-7B | 15.441 | 224 | 249 |
+| LLaVA-OneVision-7B | 14.957 | 224 | 251 |
+| Gemma3-12B | 22.724 | 576 | 83 |
+| Nemotron-H-8B | 15.646 | 161.875 | 346 |
+| DeepSeek-V3 MLA | 1,249.835 | 274.5 | 0 |
+| Llama3.3-70B | 131.503 | 1,280 | 0 |
+
+Gemma sliding-window eviction reduces KV from 1,536 to 576 MiB per sequence.
+The planner reserves 10% of VRAM plus runtime overhead. Zero indicates
+insufficient memory for the resident weights. [Reproduce the estimates](#margin-routing-and-model-planning).
+
 ## FP32 vision guard · v0.9.0
 
 ![Prediction drift, throughput and peak allocation for three serving cells](assets/v9_fp32_vision_guard.png)
@@ -42,6 +87,57 @@ below used a separate run and a different embedding transfer path.
 <p align="center">
   <img src="assets/v8_serving_causal_dissection.png" alt="Real Qwen3.5-4B Causal Precision x Batching Drift Dissection on RTX 4090" width="100%">
 </p>
+
+## Margin routing and model planning
+
+Run `mm-drift-lab adaptive-precision-demo` to replay the recorded V9 margins.
+The first 32 clips set the threshold. The remaining 32 are held out by
+position. The empirical threshold of 0.00507 left **2/32 flips** on that
+second half. The archived aggregate timings give a crossover of **25.49%**.
+For serial rechecks the two-tier plan is faster exactly when the fraction
+escalated is below `(static_seconds - fast_seconds) / safe_seconds`, with
+all costs per item. A cache changes the incremental safe cost. Fixed overhead,
+queueing and batch composition can change measured throughput.
+
+~~~python
+from mm_drift_lab import calibrate_margin_threshold, MarginAdaptivePrecisionRouter
+
+policy = calibrate_margin_threshold(
+    fast_cal, reference_cal, static_logits=guarded_cal,
+    fast_sec_per_item=fast_time, safe_sec_per_item=reference_time,
+    static_sec_per_item=guarded_time, max_flip_rate=.10, alpha_conformal=.05,
+)
+router = MarginAdaptivePrecisionRouter(policy)
+recheck = router.route(fast_test)
+report = router.evaluate(fast_test, reference_test)
+~~~
+
+Use independent calibration pairs and evaluate the frozen policy once.
+The flip target is marginal disagreement with the reference. The router uses
+a [one-sided order statistic](https://www.jmp.com/content/dam/jmp/documents/en/support/jmp162/basic-analysis.pdf#page=85)
+and binomial inversion under iid traffic. When comparing a measured static arm
+it divides the confidence error between arms. A zero target requires rechecking
+everything for a distribution-free guarantee. Omitting `alpha_conformal` selects
+an empirical threshold. Without static logits the empirical comparison assumes
+the guard matches the reference. The returned mask always describes the two-tier
+alternative, even when the recommendation favors static serving.
+
+Run `mm-drift-lab matrix-plan --vram-gb 80 --seq-tokens 4096` with optional
+`--fp32-vision`. Totals include resident experts, estimated vision weights,
+block-rounded KV and per-sequence recurrent state. Parameter counts are
+estimates. The matrix assumes sliding-cache eviction on Gemma and reports
+full-context KV alongside it. Shared-prefix plans retain the upper bound.
+The [Qwen3.5-4B config](https://huggingface.co/Qwen/Qwen3.5-4B/blob/main/config.json)
+uses 32 value heads. The matrix string key uses that shape (49.5 MiB/sequence).
+Use `qwen35-4b-hf` in `kv-plan` for the same result. The older `qwen35-4b`
+preset there preserves the 16-value-head v0.9 calculation.
+
+Reference configurations include [Qwen2.5-VL](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct/blob/main/config.json),
+[LLaVA-OneVision](https://huggingface.co/llava-hf/llava-onevision-qwen2-7b-ov-hf/blob/main/config.json),
+[DeepSeek-V3](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json),
+[Gemma 3](https://huggingface.co/unsloth/gemma-3-12b-it/blob/main/config.json),
+[Llama 3.3](https://huggingface.co/unsloth/Llama-3.3-70B-Instruct/blob/main/config.json)
+and [Nemotron-H](https://huggingface.co/nvidia/Nemotron-H-8B-Reasoning-128K/blob/main/config.json).
 
 ## Selective FP32 vision inference
 

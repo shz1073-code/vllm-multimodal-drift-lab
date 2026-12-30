@@ -7,6 +7,8 @@ from importlib import resources
 import json
 from pathlib import Path
 
+from mm_drift_lab.serving.adaptive_precision import adaptive_precision_demo
+from mm_drift_lab.serving.kv_planner import compare_model_matrix
 from mm_drift_lab.serving.audit_vllm_lora import validate_tuned_shrink_json
 from mm_drift_lab.serving.causal_dissector import (
     CAPABILITY_LEVELS,
@@ -70,6 +72,13 @@ def main(argv: list[str] | None = None) -> None:
         help='Path to SHRINK JSON (defaults to bundled RTX 4090 split_k=1 config)',
     )
 
+    sub.add_parser('adaptive-precision-demo', help='Replay V9 margin routing and cost crossover')
+    matrix = sub.add_parser('matrix-plan', help='Compare seven HF model families')
+    matrix.add_argument('--vram-gb', '--vram-gib', type=float, default=80.)
+    matrix.add_argument('--seq-tokens', type=int, default=4096)
+    matrix.add_argument('--kv-dtype', default='bf16')
+    matrix.add_argument('--weight-dtype', default='bf16')
+    matrix.add_argument('--fp32-vision', action='store_true')
     precision = sub.add_parser('precision-plan', help='Estimate FP32 vision and KV headroom')
     source = precision.add_mutually_exclusive_group()
     source.add_argument('--model', choices=sorted(PRESETS), default='qwen35-4b')
@@ -154,6 +163,16 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         if not report['all_split_k_one']:
             raise SystemExit(1)
+        return
+    if args.cmd == 'adaptive-precision-demo':
+        print(json.dumps(adaptive_precision_demo(), indent=2, allow_nan=False))
+        return
+    if args.cmd == 'matrix-plan':
+        rows = compare_model_matrix(
+            vram_gib=args.vram_gb, seq_tokens=args.seq_tokens, weight_dtype=args.weight_dtype,
+            kv_dtype=args.kv_dtype, fp32_vision=args.fp32_vision,
+        )
+        print(json.dumps({'rows': rows}, indent=2, allow_nan=False))
         return
     if args.cmd == 'precision-plan':
         spec = (spec_from_hf_config(json.loads(args.hf_config.read_text(encoding='utf-8')))

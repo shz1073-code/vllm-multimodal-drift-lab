@@ -36,3 +36,5 @@ jobs:
           mm-drift-lab bench-demo --concurrency 4 --requests 8
           mm-drift-lab analyze-receipts
           mm-drift-lab precision-plan --model qwen35-4b --vram-gb 24
+          mm-drift-lab matrix-plan --vram-gb 80 --seq-tokens 4096
+          mm-drift-lab adaptive-precision-demo
